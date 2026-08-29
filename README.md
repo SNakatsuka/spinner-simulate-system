@@ -30,6 +30,14 @@ Suppress progress updates for scripts and CI:
 python spinner_sim.py --spins 100000 --model model3 --quiet
 ```
 
+Generate a fresh seed from operating-system entropy while preserving replayability:
+
+```bash
+python spinner_sim.py --spins 100000 --model model3 --seed random
+```
+
+The resolved integer seed is printed and stored in `summary.csv` and the HTML report. Pass that integer back to `--seed` to reproduce the run exactly. The default remains the fixed seed `42`.
+
 Use fewer bootstrap resamples for a quick exploratory run:
 
 ```bash
@@ -54,10 +62,40 @@ The top-level report compares lag-1 mutual information and maximum sector-probab
 - lag autocorrelation;
 - player and transition tables.
 
+## Repeated sample-size experiment
+
+Use multiple independent replicates to distinguish finite-sample decay from a persistent non-zero plateau:
+
+```bash
+python spinner_sim.py \
+  --sample-size-sweep 100,300,1000,3000,10000,30000,100000 \
+  --replicates 20 \
+  --seed random \
+  --output spinner_sweep \
+  --open-report
+```
+
+Every model run receives an independent, recorded child seed derived from the master seed. The sweep writes `experiment_manifest.json`, `seed_manifest.csv`, per-run `sweep_results.csv`, aggregated `sweep_summary.csv`, a convergence chart, and a self-contained HTML report. Completed rows are checkpointed to `sweep_results.csv` during the run, while individual spins are not retained. Reusing one seed across models would not constitute a true common-random-number design because the models consume different numbers of random draws.
+
+Practical equivalence is optional and requires explicit scientific bounds:
+
+```bash
+python spinner_sim.py \
+  --sample-size-sweep 1000,10000,100000 \
+  --replicates 50 \
+  --mi-equivalence-threshold 0.0001 \
+  --deviation-equivalence-threshold 0.001 \
+  --output spinner_equivalence
+```
+
+The MI report includes the raw plug-in estimate, its first-order finite-sample bias estimate, and the signed bias-corrected value. Equivalence is declared only when the empirical 95% interval lies completely inside the supplied bound.
+
 ## Test
 
 ```bash
 pytest
 ```
+
+GitHub Actions runs the suite on Python 3.11 and 3.12 for every pull request. It also uploads a small sample-size-sweep HTML report as the `spinner-sweep-report` workflow artifact.
 
 The suite checks turn normalization, sector mapping, stopping distance, reproducibility, Model 0 uniformity, transition normalization, progress completion, HTML reporting, numerical edge cases, and the no-radians core constraint.

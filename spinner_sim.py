@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import secrets
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -21,12 +24,15 @@ from spinner_report import (
     open_report,
     write_comparison_report,
     write_model_report,
+    write_sweep_report,
 )
 
 try:
+    from scipy.stats import chi2 as chi2_distribution
     from scipy.stats import chisquare
 except ImportError:
     chisquare = None
+    chi2_distribution = None
 
 
 # ============================================================
@@ -892,6 +898,62 @@ def mutual_information_lag1(
     return float(mi)
 
 
+def mutual_information_bias_bits(n_pairs: int) -> float:
+    """First-order plug-in MI bias for a 10 by 10 contingency table."""
+
+    if n_pairs <= 0:
+        return float("nan")
+    degrees_of_freedom = (N_SECTORS - 1) ** 2
+    return degrees_of_freedom / (2.0 * n_pairs * math.log(2.0))
+
+
+def corrected_mutual_information_lag1(
+    values: Iterable[int],
+) -> dict[str, float]:
+    x = np.asarray(list(values), dtype=int)
+    raw = mutual_information_lag1(x)
+    bias = mutual_information_bias_bits(len(x) - 1)
+    corrected = raw - bias
+    return {
+        "raw_bits": raw,
+        "bias_estimate_bits": bias,
+        "corrected_bits": corrected,
+        "corrected_nonnegative_bits": max(0.0, corrected),
+    }
+
+
+def transition_independence_test(
+    values: Iterable[int],
+) -> dict[str, float | int | None]:
+    """Nominal likelihood-ratio test derived from lag-1 MI.
+
+    Adjacent transition pairs overlap and can be state-dependent, so the
+    chi-square p-value is a diagnostic rather than a final inferential result.
+    """
+
+    x = np.asarray(list(values), dtype=int)
+    n_pairs = len(x) - 1
+    if n_pairs <= 0:
+        return {
+            "statistic": float("nan"),
+            "degrees_of_freedom": (N_SECTORS - 1) ** 2,
+            "p_value": None,
+        }
+
+    mi = mutual_information_lag1(x)
+    statistic = 2.0 * n_pairs * math.log(2.0) * mi
+    degrees_of_freedom = (N_SECTORS - 1) ** 2
+    p_value = None
+    if chi2_distribution is not None:
+        p_value = float(chi2_distribution.sf(statistic, degrees_of_freedom))
+
+    return {
+        "statistic": float(statistic),
+        "degrees_of_freedom": degrees_of_freedom,
+        "p_value": p_value,
+    }
+
+
 def bootstrap_distribution_ci(
     df: pd.DataFrame,
     n_bootstrap: int = 2_000,
@@ -1151,12 +1213,26 @@ def save_model_comparison_plot(
 ) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
 
+    positions = np.arange(len(summary))
+    width = 0.38
     axes[0].bar(
-        summary["model"],
+        positions - width / 2,
         summary["lag1_mutual_information_bits"],
+        width=width,
+        label="Raw",
     )
+    axes[0].bar(
+        positions + width / 2,
+        summary["lag1_mi_bias_corrected_bits"],
+        width=width,
+        label="Bias-corrected",
+    )
+    axes[0].axhline(0.0, color="black", linewidth=0.8)
+    axes[0].set_xticks(positions)
+    axes[0].set_xticklabels(summary["model"])
     axes[0].set_title("Lag-1 mutual information")
     axes[0].set_ylabel("Bits")
+    axes[0].legend()
 
     axes[1].bar(
         summary["model"],
@@ -1170,6 +1246,92 @@ def save_model_comparison_plot(
     plt.close(fig)
 
 
+def save_sweep_plot(
+    summary: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    """Visualize finite-sample decay and possible non-zero plateaus."""
+
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+    panels = [
+        (
+            axes[0, 0],
+            "raw_mi_mean",
+            "raw_mi_ci_lower",
+            "raw_mi_ci_upper",
+            "Raw lag-1 mutual information",
+            "Bits",
+        ),
+        (
+            axes[0, 1],
+            "corrected_mi_mean",
+            "corrected_mi_ci_lower",
+            "corrected_mi_ci_upper",
+            "Bias-corrected lag-1 mutual information",
+            "Bits",
+        ),
+        (
+            axes[1, 0],
+            "max_deviation_mean",
+            "max_deviation_ci_lower",
+            "max_deviation_ci_upper",
+            "Maximum sector probability deviation",
+            "|P(sector) - 0.1|",
+        ),
+    ]
+
+    for ax, mean, lower, upper, title, ylabel in panels:
+        for model, group in summary.groupby("model", sort=False):
+            group = group.sort_values("sample_size")
+            x = group["sample_size"].to_numpy(dtype=float)
+            y = group[mean].to_numpy(dtype=float)
+            lo = group[lower].to_numpy(dtype=float)
+            hi = group[upper].to_numpy(dtype=float)
+            ax.plot(x, y, marker="o", label=model)
+            ax.fill_between(x, lo, hi, alpha=0.14)
+        ax.set_xscale("log")
+        ax.set_title(title)
+        ax.set_xlabel("Spins per run")
+        ax.set_ylabel(ylabel)
+        ax.grid(alpha=0.25)
+
+        if mean == "corrected_mi_mean" and "mi_equivalence_threshold_bits" in summary:
+            threshold = float(summary["mi_equivalence_threshold_bits"].dropna().iloc[0])
+            ax.axhline(threshold, linestyle="--", color="black", linewidth=1)
+            ax.axhline(-threshold, linestyle="--", color="black", linewidth=1)
+        if (
+            mean == "max_deviation_mean"
+            and "deviation_equivalence_threshold" in summary
+        ):
+            threshold = float(
+                summary["deviation_equivalence_threshold"].dropna().iloc[0]
+            )
+            ax.axhline(threshold, linestyle="--", color="black", linewidth=1)
+
+    rejection_ax = axes[1, 1]
+    for model, group in summary.groupby("model", sort=False):
+        group = group.sort_values("sample_size")
+        rejection_ax.plot(
+            group["sample_size"],
+            group["chi_square_rejection_rate"],
+            marker="o",
+            label=model,
+        )
+    rejection_ax.axhline(0.05, linestyle="--", color="black", linewidth=1)
+    rejection_ax.set_xscale("log")
+    rejection_ax.set_ylim(-0.02, 1.02)
+    rejection_ax.set_title("Uniformity-test rejection rate")
+    rejection_ax.set_xlabel("Spins per run")
+    rejection_ax.set_ylabel("Fraction with p < 0.05")
+    rejection_ax.grid(alpha=0.25)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=len(labels))
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
 # ============================================================
 # Reporting
 # ============================================================
@@ -1179,6 +1341,7 @@ def run_analysis(
     output_dir: Path,
     progress_callback: ProgressCallback | None = None,
     n_bootstrap: int = 2_000,
+    seed: int | None = None,
 ) -> dict:
     output_dir.mkdir(
         parents=True,
@@ -1221,9 +1384,9 @@ def run_analysis(
 
     chi2 = chi_square_uniform(df)
 
-    mi = mutual_information_lag1(
-        df["result"]
-    )
+    mi_metrics = corrected_mutual_information_lag1(df["result"])
+    mi = mi_metrics["raw_bits"]
+    transition_test = transition_independence_test(df["result"])
     emit_progress(
         progress_callback,
         phase="analysis",
@@ -1308,7 +1471,13 @@ def run_analysis(
 
     summary = {
         "n_spins": len(df),
+        "seed": seed,
         "lag1_mutual_information_bits": mi,
+        "lag1_mi_bias_estimate_bits": mi_metrics["bias_estimate_bits"],
+        "lag1_mi_bias_corrected_bits": mi_metrics["corrected_bits"],
+        "transition_g_statistic": transition_test["statistic"],
+        "transition_g_degrees_of_freedom": transition_test["degrees_of_freedom"],
+        "transition_g_nominal_p_value": transition_test["p_value"],
         "chi_square_statistic": chi2["statistic"],
         "chi_square_p_value": chi2["p_value"],
     }
@@ -1338,6 +1507,10 @@ def run_analysis(
         transition_matrix=transitions,
         chi_square=chi2,
         mutual_information_bits=mi,
+        mutual_information_bias_bits=mi_metrics["bias_estimate_bits"],
+        corrected_mutual_information_bits=mi_metrics["corrected_bits"],
+        transition_test=transition_test,
+        seed=seed,
     )
 
     emit_progress(
@@ -1357,6 +1530,8 @@ def run_analysis(
         "bootstrap_ci": bootstrap_ci,
         "chi_square": chi2,
         "mutual_information_bits": mi,
+        "mutual_information": mi_metrics,
+        "transition_independence": transition_test,
         "report_path": report_path,
     }
 
@@ -1434,6 +1609,7 @@ def run_model_comparison(
             model_dir,
             progress_callback=progress_callback,
             n_bootstrap=n_bootstrap,
+            seed=config.seed,
         )
 
         distribution = analysis["distribution"]
@@ -1448,12 +1624,19 @@ def run_model_comparison(
             {
                 "model": model.value,
                 "n_spins": len(df),
+                "seed": config.seed,
                 "chi_square_statistic":
                     analysis["chi_square"]["statistic"],
                 "chi_square_p_value":
                     analysis["chi_square"]["p_value"],
                 "lag1_mutual_information_bits":
                     analysis["mutual_information_bits"],
+                "lag1_mi_bias_estimate_bits":
+                    analysis["mutual_information"]["bias_estimate_bits"],
+                "lag1_mi_bias_corrected_bits":
+                    analysis["mutual_information"]["corrected_bits"],
+                "transition_g_nominal_p_value":
+                    analysis["transition_independence"]["p_value"],
                 "max_abs_sector_probability_deviation":
                     max_abs_deviation,
             }
@@ -1475,6 +1658,237 @@ def run_model_comparison(
     )
     write_comparison_report(output_root, summary)
 
+    return summary
+
+
+# ============================================================
+# Repeated sample-size experiment
+# ============================================================
+
+def build_sweep_seed_schedule(
+    master_seed: int,
+    sample_sizes: list[int],
+    n_replicates: int,
+) -> pd.DataFrame:
+    """Create deterministic independent child seeds for every model run."""
+
+    if not sample_sizes or any(size <= 1 for size in sample_sizes):
+        raise ValueError("sample sizes must contain integers greater than 1")
+    if n_replicates <= 0:
+        raise ValueError("n_replicates must be > 0")
+
+    combinations = len(sample_sizes) * n_replicates * len(ModelLevel)
+    children = np.random.SeedSequence(master_seed).spawn(combinations)
+    rows = []
+    child_index = 0
+    for sample_size in sample_sizes:
+        for replicate in range(1, n_replicates + 1):
+            for model in ModelLevel:
+                seed = int(
+                    children[child_index].generate_state(1, dtype=np.uint64)[0]
+                )
+                rows.append(
+                    {
+                        "sample_size": sample_size,
+                        "replicate": replicate,
+                        "model": model.value,
+                        "seed": seed,
+                    }
+                )
+                child_index += 1
+    return pd.DataFrame(rows)
+
+
+def summarize_sweep(
+    results: pd.DataFrame,
+    *,
+    mi_equivalence_threshold_bits: float | None = None,
+    deviation_equivalence_threshold: float | None = None,
+) -> pd.DataFrame:
+    rows: list[dict] = []
+    metric_names = {
+        "raw_mi_bits": "raw_mi",
+        "corrected_mi_bits": "corrected_mi",
+        "max_abs_sector_probability_deviation": "max_deviation",
+        "runtime_seconds": "runtime_seconds",
+    }
+
+    for (sample_size, model), group in results.groupby(
+        ["sample_size", "model"],
+        sort=True,
+    ):
+        row: dict[str, object] = {
+            "sample_size": int(sample_size),
+            "model": str(model),
+            "n_replicates": len(group),
+            "chi_square_rejection_rate": float(
+                group["chi_square_reject_0_05"].mean()
+            ),
+        }
+        for source, target in metric_names.items():
+            values = group[source].astype(float)
+            row[f"{target}_mean"] = float(values.mean())
+            row[f"{target}_sd"] = float(values.std(ddof=1)) if len(values) > 1 else 0.0
+            row[f"{target}_ci_lower"] = float(values.quantile(0.025))
+            row[f"{target}_ci_upper"] = float(values.quantile(0.975))
+
+        if mi_equivalence_threshold_bits is not None:
+            row["mi_equivalence_threshold_bits"] = mi_equivalence_threshold_bits
+            row["mi_equivalent"] = bool(
+                row["corrected_mi_ci_lower"] > -mi_equivalence_threshold_bits
+                and row["corrected_mi_ci_upper"] < mi_equivalence_threshold_bits
+            )
+
+        if deviation_equivalence_threshold is not None:
+            row["deviation_equivalence_threshold"] = deviation_equivalence_threshold
+            row["deviation_equivalent"] = bool(
+                row["max_deviation_ci_upper"] < deviation_equivalence_threshold
+            )
+
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def run_sample_size_sweep(
+    wheel: Wheel,
+    players: list[Player],
+    base_config: SimulationConfig,
+    sample_sizes: list[int],
+    n_replicates: int,
+    output_root: Path,
+    progress_callback: ProgressCallback | None = None,
+    mi_equivalence_threshold_bits: float | None = None,
+    deviation_equivalence_threshold: float | None = None,
+) -> pd.DataFrame:
+    """Repeat every model over increasing N to reveal decay or plateaus."""
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    experiment_manifest = {
+        "master_seed": base_config.seed,
+        "seed_mode": (
+            "independent child seed per model run via "
+            "numpy.random.SeedSequence.spawn"
+        ),
+        "sample_sizes": sample_sizes,
+        "n_replicates": n_replicates,
+        "models": [model.value for model in ModelLevel],
+        "initial_sector": base_config.initial_sector,
+        "shared_omega_mean_turns_per_s": base_config.shared_omega_mean,
+        "shared_omega_sd_turns_per_s": base_config.shared_omega_sd,
+        "mi_equivalence_threshold_bits": mi_equivalence_threshold_bits,
+        "deviation_equivalence_threshold": deviation_equivalence_threshold,
+        "notes": (
+            "Physical parameters are illustrative. The first-order MI bias "
+            "approximation can be inaccurate for sparse 10x10 tables."
+        ),
+    }
+    (output_root / "experiment_manifest.json").write_text(
+        json.dumps(experiment_manifest, indent=2),
+        encoding="utf-8",
+    )
+    schedule = build_sweep_seed_schedule(
+        base_config.seed,
+        sample_sizes,
+        n_replicates,
+    )
+    schedule.to_csv(output_root / "seed_manifest.csv", index=False)
+
+    total_runs = len(schedule)
+    completed_runs = 0
+    results_path = output_root / "sweep_results.csv"
+    wrote_results_header = False
+    emit_progress(
+        progress_callback,
+        phase="sweep",
+        completed=0,
+        total=total_runs,
+        detail="starting repeated experiment",
+    )
+
+    rows: list[dict] = []
+    for scheduled in schedule.itertuples(index=False):
+        model = ModelLevel(scheduled.model)
+        config = SimulationConfig(
+            model=model,
+            n_spins=int(scheduled.sample_size),
+            initial_sector=base_config.initial_sector,
+            seed=int(scheduled.seed),
+            shared_omega_mean=base_config.shared_omega_mean,
+            shared_omega_sd=base_config.shared_omega_sd,
+        )
+        started_at = time.perf_counter()
+        df = simulate(wheel, players, config)
+        runtime_seconds = time.perf_counter() - started_at
+
+        distribution = overall_distribution(df)
+        max_deviation = float(distribution["deviation"].abs().max())
+        chi2 = chi_square_uniform(df)
+        mi = corrected_mutual_information_lag1(df["result"])
+        transition_test = transition_independence_test(df["result"])
+        chi_square_p = chi2["p_value"]
+
+        row = {
+            "sample_size": config.n_spins,
+            "replicate": int(scheduled.replicate),
+            "model": model.value,
+            "seed": config.seed,
+            "raw_mi_bits": mi["raw_bits"],
+            "mi_bias_estimate_bits": mi["bias_estimate_bits"],
+            "corrected_mi_bits": mi["corrected_bits"],
+            "corrected_nonnegative_mi_bits": mi[
+                "corrected_nonnegative_bits"
+            ],
+            "max_abs_sector_probability_deviation": max_deviation,
+            "chi_square_statistic": chi2["statistic"],
+            "chi_square_p_value": chi_square_p,
+            "chi_square_reject_0_05": bool(
+                chi_square_p is not None and chi_square_p < 0.05
+            ),
+            "transition_g_statistic": transition_test["statistic"],
+            "transition_g_nominal_p_value": transition_test["p_value"],
+            "runtime_seconds": runtime_seconds,
+        }
+        rows.append(row)
+        pd.DataFrame([row]).to_csv(
+            results_path,
+            mode="w" if not wrote_results_header else "a",
+            header=not wrote_results_header,
+            index=False,
+        )
+        wrote_results_header = True
+
+        completed_runs += 1
+        emit_progress(
+            progress_callback,
+            phase="sweep",
+            completed=completed_runs,
+            total=total_runs,
+            model=model.value,
+            detail=(
+                f"N={config.n_spins:,} "
+                f"replicate={scheduled.replicate}/{n_replicates}"
+            ),
+        )
+
+    results = pd.DataFrame(rows)
+    results.to_csv(results_path, index=False)
+
+    summary = summarize_sweep(
+        results,
+        mi_equivalence_threshold_bits=mi_equivalence_threshold_bits,
+        deviation_equivalence_threshold=deviation_equivalence_threshold,
+    )
+    summary.to_csv(output_root / "sweep_summary.csv", index=False)
+    save_sweep_plot(summary, output_root / "sweep.png")
+    write_sweep_report(
+        output_root,
+        summary=summary,
+        master_seed=base_config.seed,
+        n_replicates=n_replicates,
+        mi_equivalence_threshold_bits=mi_equivalence_threshold_bits,
+        deviation_equivalence_threshold=deviation_equivalence_threshold,
+    )
     return summary
 
 
@@ -1552,6 +1966,51 @@ def positive_int(value: str) -> int:
     return parsed
 
 
+def positive_float(value: str) -> float:
+    parsed = float(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("value must be greater than zero")
+    return parsed
+
+
+def parse_seed(value: str) -> int | str:
+    if value.lower() == "random":
+        return "random"
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "seed must be a non-negative integer or 'random'"
+        ) from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(
+            "seed must be a non-negative integer or 'random'"
+        )
+    return parsed
+
+
+def resolve_seed(seed: int | str) -> int:
+    """Resolve random mode once, then record and reuse the concrete seed."""
+
+    if seed == "random":
+        return secrets.randbits(63)
+    return int(seed)
+
+
+def parse_sample_sizes(value: str) -> list[int]:
+    try:
+        sizes = [int(part.strip()) for part in value.split(",") if part.strip()]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "sample sizes must be comma-separated integers"
+        ) from error
+    if not sizes or any(size <= 1 for size in sizes):
+        raise argparse.ArgumentTypeError(
+            "sample sizes must contain integers greater than 1"
+        )
+    return list(dict.fromkeys(sizes))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -1569,9 +2028,9 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--seed",
-        type=int,
+        type=parse_seed,
         default=42,
-        help="Random seed.",
+        help="Non-negative random seed, or 'random' to generate and record one.",
     )
 
     parser.add_argument(
@@ -1600,6 +2059,32 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--sample-size-sweep",
+        type=parse_sample_sizes,
+        metavar="N1,N2,...",
+        help="Repeat all models over comma-separated spin counts.",
+    )
+
+    parser.add_argument(
+        "--replicates",
+        type=positive_int,
+        default=20,
+        help="Independent paired replicates per sample size in sweep mode.",
+    )
+
+    parser.add_argument(
+        "--mi-equivalence-threshold",
+        type=positive_float,
+        help="Practical equivalence bound for corrected MI in bits.",
+    )
+
+    parser.add_argument(
+        "--deviation-equivalence-threshold",
+        type=positive_float,
+        help="Practical equivalence bound for maximum sector deviation.",
+    )
+
+    parser.add_argument(
         "--output",
         type=Path,
         default=Path("spinner_output"),
@@ -1625,12 +2110,16 @@ def parse_args() -> argparse.Namespace:
         help="Open the generated HTML report in the default browser.",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.compare_all and args.sample_size_sweep:
+        parser.error("--compare-all and --sample-size-sweep are mutually exclusive")
+    return args
 
 
 def main() -> None:
     args = parse_args()
     progress_callback = None if args.quiet else ConsoleProgress()
+    resolved_seed = resolve_seed(args.seed)
 
     players = build_default_players()
     wheel = build_default_wheel()
@@ -1639,7 +2128,7 @@ def main() -> None:
         model=ModelLevel(args.model),
         n_spins=args.spins,
         initial_sector=args.initial_sector,
-        seed=args.seed,
+        seed=resolved_seed,
         shared_omega_mean=6.0,
         shared_omega_sd=0.6,
     )
@@ -1648,6 +2137,40 @@ def main() -> None:
         parents=True,
         exist_ok=True,
     )
+
+    print(f"Resolved seed: {resolved_seed}")
+
+    if args.sample_size_sweep:
+        summary = run_sample_size_sweep(
+            wheel=wheel,
+            players=players,
+            base_config=base_config,
+            sample_sizes=args.sample_size_sweep,
+            n_replicates=args.replicates,
+            output_root=args.output,
+            progress_callback=progress_callback,
+            mi_equivalence_threshold_bits=args.mi_equivalence_threshold,
+            deviation_equivalence_threshold=(
+                args.deviation_equivalence_threshold
+            ),
+        )
+        print("\n=== Sample-size sweep ===")
+        display_columns = [
+            "sample_size",
+            "model",
+            "n_replicates",
+            "raw_mi_mean",
+            "corrected_mi_mean",
+            "max_deviation_mean",
+            "chi_square_rejection_rate",
+        ]
+        print(summary[display_columns].to_string(index=False))
+        report_path = args.output / "report.html"
+        print(f"\nOutputs written to: {args.output.resolve()}")
+        print(f"HTML report: {report_path.resolve()}")
+        if args.open_report:
+            open_report(report_path)
+        return
 
     if args.compare_all:
         summary = run_model_comparison(
@@ -1711,6 +2234,7 @@ def main() -> None:
         args.output,
         progress_callback=progress_callback,
         n_bootstrap=args.bootstrap_samples,
+        seed=resolved_seed,
     )
 
     print("\n=== Distribution ===")
@@ -1728,9 +2252,10 @@ def main() -> None:
         "\n=== Lag-1 mutual information ==="
     )
 
-    print(
-        f"{analysis['mutual_information_bits']:.8f} bits"
-    )
+    mi = analysis["mutual_information"]
+    print(f"raw:       {mi['raw_bits']:.8f} bits")
+    print(f"bias:      {mi['bias_estimate_bits']:.8f} bits")
+    print(f"corrected: {mi['corrected_bits']:.8f} bits")
 
     print(
         f"\nOutputs written to: "

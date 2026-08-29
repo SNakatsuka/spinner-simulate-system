@@ -14,9 +14,16 @@ from spinner_sim import (
     LifeGameSpinner,
     ModelLevel,
     SimulationConfig,
+    build_sweep_seed_schedule,
     build_default_players,
     build_default_wheel,
+    corrected_mutual_information_lag1,
+    mutual_information_bias_bits,
+    parse_sample_sizes,
+    parse_seed,
+    resolve_seed,
     run_analysis,
+    run_sample_size_sweep,
     simulate,
     stopping_distance_turns,
     transition_matrix,
@@ -38,6 +45,20 @@ def test_sector_round_trip(sector: int) -> None:
 
 def test_stopping_distance() -> None:
     assert stopping_distance_turns(6.0, 6.0) == pytest.approx(3.0)
+
+
+def test_mi_bias_matches_first_order_formula() -> None:
+    expected = 81 / (2 * 99_999 * np.log(2))
+    assert mutual_information_bias_bits(99_999) == pytest.approx(expected)
+
+
+def test_corrected_mi_reports_raw_bias_and_signed_result() -> None:
+    values = np.tile(np.arange(1, 11), 20)
+    metrics = corrected_mutual_information_lag1(values)
+    assert metrics["corrected_bits"] == pytest.approx(
+        metrics["raw_bits"] - metrics["bias_estimate_bits"]
+    )
+    assert metrics["corrected_nonnegative_bits"] >= 0
 
 
 @pytest.mark.parametrize(
@@ -90,6 +111,27 @@ def test_progress_callback_reaches_completion() -> None:
     assert events[-1].model == "model1"
 
 
+def test_seed_parsing_and_fixed_resolution() -> None:
+    assert parse_seed("42") == 42
+    assert parse_seed("random") == "random"
+    assert resolve_seed(42) == 42
+    generated = resolve_seed("random")
+    assert isinstance(generated, int)
+    assert 0 <= generated < 2**63
+
+
+def test_sample_size_parser_preserves_order_and_removes_duplicates() -> None:
+    assert parse_sample_sizes("100, 300,100") == [100, 300]
+
+
+def test_sweep_seed_schedule_is_reproducible() -> None:
+    first = build_sweep_seed_schedule(123, [20, 50], 3)
+    second = build_sweep_seed_schedule(123, [20, 50], 3)
+    pd.testing.assert_frame_equal(first, second)
+    assert first["seed"].nunique() == len(first)
+    assert len(first) == 2 * 3 * 4
+
+
 def test_console_progress_shows_completion() -> None:
     stream = io.StringIO()
     progress = ConsoleProgress(stream=stream)
@@ -140,6 +182,31 @@ def test_analysis_generates_self_contained_html_report(tmp_path: Path) -> None:
     assert "model3 spinner report" in content
     assert "data:image/png;base64," in content
     assert (tmp_path / "transition_deviation.png").exists()
+
+
+def test_sample_size_sweep_writes_replayable_report(tmp_path: Path) -> None:
+    config = SimulationConfig(model=ModelLevel.MODEL_3, n_spins=20, seed=55)
+    summary = run_sample_size_sweep(
+        build_default_wheel(),
+        build_default_players(),
+        config,
+        sample_sizes=[20, 40],
+        n_replicates=2,
+        output_root=tmp_path,
+        mi_equivalence_threshold_bits=10.0,
+        deviation_equivalence_threshold=0.5,
+    )
+    assert len(summary) == 8
+    assert summary["mi_equivalent"].all()
+    assert summary["deviation_equivalent"].all()
+    assert (tmp_path / "seed_manifest.csv").exists()
+    assert (tmp_path / "experiment_manifest.json").exists()
+    assert (tmp_path / "sweep_results.csv").exists()
+    assert (tmp_path / "sweep_summary.csv").exists()
+    assert (tmp_path / "sweep.png").exists()
+    report = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "Repeated sample-size experiment" in report
+    assert "data:image/png;base64," in report
 
 
 def test_simulation_core_does_not_use_pi_or_radian_conversion() -> None:
