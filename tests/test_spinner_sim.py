@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 import spinner_sim
+from spinner_phase import fractional_turns, phase_harmonics, phase_histogram
 from spinner_progress import ConsoleProgress, ProgressEvent
 from spinner_sim import (
     LifeGameSpinner,
@@ -17,6 +18,7 @@ from spinner_sim import (
     SimulationConfig,
     StateMode,
     build_control_seed_schedule,
+    build_phase_diagnostic_seed_schedule,
     build_sweep_seed_schedule,
     build_default_players,
     build_default_wheel,
@@ -27,6 +29,7 @@ from spinner_sim import (
     resolve_seed,
     run_analysis,
     run_dependency_control_sweep,
+    run_phase_kernel_diagnostics,
     run_sample_size_sweep,
     simulate,
     stopping_distance_turns,
@@ -114,6 +117,30 @@ def test_random_player_and_reset_controls_are_reproducible() -> None:
     assert not np.allclose(inherited, next_starts)
 
 
+def test_sector_center_reset_uses_only_sector_centers() -> None:
+    config = SimulationConfig(
+        model=ModelLevel.MODEL_2,
+        n_spins=100,
+        seed=89,
+        state_mode=StateMode.RESET_SECTOR_UNIFORM,
+    )
+    results = simulate(build_default_wheel(), build_default_players(), config)
+    centers = {
+        LifeGameSpinner.sector_to_turn(sector) for sector in range(1, 11)
+    }
+    assert set(results["start_turn"]).issubset(centers)
+
+
+def test_phase_analysis_reduces_turns_and_detects_uniform_grid() -> None:
+    phases = fractional_turns(np.array([-0.25, 1.25, 2.5]))
+    assert np.allclose(phases, [0.75, 0.25, 0.5])
+    grid = (np.arange(100, dtype=float) + 0.5) / 100
+    histogram = phase_histogram(grid, n_bins=10)
+    assert np.allclose(histogram["probability"], 0.1)
+    harmonics = phase_harmonics(grid, max_harmonic=3)
+    assert np.all(harmonics["amplitude"].to_numpy() < 1e-12)
+
+
 def test_model0_is_near_uniform_with_fixed_seed() -> None:
     config = SimulationConfig(model=ModelLevel.MODEL_0, n_spins=20_000, seed=9)
     results = simulate(build_default_wheel(), build_default_players(), config)
@@ -172,6 +199,14 @@ def test_control_seed_schedule_is_reproducible() -> None:
     pd.testing.assert_frame_equal(first, second)
     assert first["seed"].nunique() == len(first)
     assert len(first) == 2 * 2 * 2 * 4
+
+
+def test_phase_diagnostic_seed_schedule_is_reproducible() -> None:
+    first = build_phase_diagnostic_seed_schedule(789, [30, 60], 2)
+    second = build_phase_diagnostic_seed_schedule(789, [30, 60], 2)
+    pd.testing.assert_frame_equal(first, second)
+    assert first["seed"].nunique() == len(first)
+    assert len(first) == 2 * 2 * 7
 
 
 def test_console_progress_shows_completion() -> None:
@@ -276,6 +311,43 @@ def test_dependency_control_sweep_writes_report(tmp_path: Path) -> None:
     assert (tmp_path / "control_mi.png").exists()
     report = (tmp_path / "report.html").read_text(encoding="utf-8")
     assert "Dependency cause controls" in report
+    assert "data:image/png;base64," in report
+
+
+def test_phase_kernel_diagnostics_write_research_report(tmp_path: Path) -> None:
+    config = SimulationConfig(model=ModelLevel.MODEL_3, n_spins=20, seed=92)
+    summary = run_phase_kernel_diagnostics(
+        build_default_wheel(),
+        build_default_players(),
+        config,
+        sample_sizes=[20, 40],
+        n_replicates=2,
+        output_root=tmp_path,
+        phase_bins=10,
+        max_harmonic=3,
+    )
+    assert len(summary) == 2 * 7
+    assert set(summary["condition"]) == {
+        "inherit",
+        "reset_continuous",
+        "reset_sector_centers",
+    }
+    for filename in (
+        "phase_manifest.json",
+        "phase_seed_manifest.csv",
+        "phase_results.csv",
+        "phase_summary.csv",
+        "phase_histograms.csv",
+        "phase_harmonics.csv",
+        "phase_kernel.png",
+        "phase_harmonics.png",
+        "phase_reset_mi.png",
+        "report.html",
+    ):
+        assert (tmp_path / filename).exists()
+    report = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "Fractional-turn phase-kernel diagnostics" in report
+    assert "Player-order controls falsified" in report
     assert "data:image/png;base64," in report
 
 

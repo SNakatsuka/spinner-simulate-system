@@ -20,11 +20,13 @@ from spinner_progress import (
     emit_progress,
     progress_stride,
 )
+from spinner_phase import phase_harmonics, phase_histogram
 from spinner_report import (
     open_report,
     write_control_report,
     write_comparison_report,
     write_model_report,
+    write_phase_kernel_report,
     write_sweep_report,
 )
 
@@ -111,6 +113,7 @@ class PlayerOrder(str, Enum):
 class StateMode(str, Enum):
     INHERIT = "inherit"
     RESET_UNIFORM = "reset_uniform"
+    RESET_SECTOR_UNIFORM = "reset_sector_uniform"
 
 
 @dataclass(frozen=True)
@@ -536,6 +539,9 @@ def simulate(
     for spin_index in range(config.n_spins):
         if config.state_mode == StateMode.RESET_UNIFORM:
             spinner.theta = float(state_rng.random())
+        elif config.state_mode == StateMode.RESET_SECTOR_UNIFORM:
+            reset_sector = int(state_rng.integers(1, N_SECTORS + 1))
+            spinner.theta = spinner.sector_to_turn(reset_sector)
 
         if config.player_order == PlayerOrder.RANDOM:
             player = players[int(player_rng.integers(0, len(players)))]
@@ -2218,6 +2224,371 @@ def run_dependency_control_sweep(
 
 
 # ============================================================
+# Fractional-turn phase-kernel diagnostics
+# ============================================================
+
+PHASE_DIAGNOSTIC_CONDITIONS: tuple[
+    tuple[ModelLevel, str, StateMode],
+    ...,
+] = (
+    (ModelLevel.MODEL_1, "inherit", StateMode.INHERIT),
+    (ModelLevel.MODEL_2, "inherit", StateMode.INHERIT),
+    (ModelLevel.MODEL_2, "reset_continuous", StateMode.RESET_UNIFORM),
+    (
+        ModelLevel.MODEL_2,
+        "reset_sector_centers",
+        StateMode.RESET_SECTOR_UNIFORM,
+    ),
+    (ModelLevel.MODEL_3, "inherit", StateMode.INHERIT),
+    (ModelLevel.MODEL_3, "reset_continuous", StateMode.RESET_UNIFORM),
+    (
+        ModelLevel.MODEL_3,
+        "reset_sector_centers",
+        StateMode.RESET_SECTOR_UNIFORM,
+    ),
+)
+
+
+def build_phase_diagnostic_seed_schedule(
+    master_seed: int,
+    sample_sizes: list[int],
+    n_replicates: int,
+) -> pd.DataFrame:
+    if not sample_sizes or any(size <= 1 for size in sample_sizes):
+        raise ValueError("sample sizes must contain integers greater than 1")
+    if n_replicates <= 0:
+        raise ValueError("n_replicates must be > 0")
+
+    total = len(sample_sizes) * n_replicates * len(
+        PHASE_DIAGNOSTIC_CONDITIONS
+    )
+    children = np.random.SeedSequence(master_seed).spawn(total)
+    rows = []
+    child_index = 0
+    for sample_size in sample_sizes:
+        for replicate in range(1, n_replicates + 1):
+            for model, condition, state_mode in PHASE_DIAGNOSTIC_CONDITIONS:
+                seed = int(
+                    children[child_index].generate_state(
+                        1,
+                        dtype=np.uint64,
+                    )[0]
+                )
+                rows.append(
+                    {
+                        "sample_size": sample_size,
+                        "replicate": replicate,
+                        "model": model.value,
+                        "condition": condition,
+                        "state_mode": state_mode.value,
+                        "seed": seed,
+                    }
+                )
+                child_index += 1
+    return pd.DataFrame(rows)
+
+
+def summarize_phase_diagnostics(results: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for keys, group in results.groupby(
+        ["sample_size", "model", "condition"],
+        sort=True,
+    ):
+        sample_size, model, condition = keys
+        corrected = group["corrected_mi_bits"].astype(float)
+        first_harmonic = group["phase_harmonic_1_amplitude"].astype(float)
+        rows.append(
+            {
+                "sample_size": int(sample_size),
+                "model": str(model),
+                "condition": str(condition),
+                "state_mode": str(group["state_mode"].iloc[0]),
+                "n_replicates": len(group),
+                "corrected_mi_mean": float(corrected.mean()),
+                "corrected_mi_ci_lower": float(corrected.quantile(0.025)),
+                "corrected_mi_ci_upper": float(corrected.quantile(0.975)),
+                "phase_harmonic_1_amplitude_mean": float(
+                    first_harmonic.mean()
+                ),
+                "phase_harmonic_1_amplitude_ci_lower": float(
+                    first_harmonic.quantile(0.025)
+                ),
+                "phase_harmonic_1_amplitude_ci_upper": float(
+                    first_harmonic.quantile(0.975)
+                ),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def save_phase_kernel_histogram_plot(
+    histogram_rows: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    largest_size = int(histogram_rows["sample_size"].max())
+    plotted = histogram_rows[
+        (histogram_rows["sample_size"] == largest_size)
+        & (histogram_rows["player"] == "all")
+    ]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4), sharey=True)
+    for ax, model in zip(axes, (
+        ModelLevel.MODEL_1,
+        ModelLevel.MODEL_2,
+        ModelLevel.MODEL_3,
+    )):
+        group = plotted[plotted["model"] == model.value]
+        averaged = group.groupby("phase_center_turn", sort=True)[
+            "probability"
+        ].mean()
+        ax.plot(averaged.index, averaged.values, color="#175cd3")
+        ax.axhline(
+            float(group["expected_probability"].iloc[0]),
+            color="black",
+            linestyle="--",
+            linewidth=0.8,
+        )
+        ax.set_title(model.value)
+        ax.set_xlabel("Fractional stopping distance (turn)")
+        ax.grid(alpha=0.25)
+    axes[0].set_ylabel("Probability per bin")
+    fig.suptitle(f"Increment phase kernel at N={largest_size:,}")
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
+def save_phase_harmonics_plot(
+    harmonic_rows: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    largest_size = int(harmonic_rows["sample_size"].max())
+    plotted = harmonic_rows[
+        (harmonic_rows["sample_size"] == largest_size)
+        & (harmonic_rows["player"] == "all")
+    ]
+    fig, ax = plt.subplots(figsize=(9, 5))
+    for model, group in plotted.groupby("model", sort=True):
+        averaged = group.groupby("harmonic", sort=True)["amplitude"].mean()
+        ax.plot(averaged.index, averaged.values, marker="o", label=model)
+    ax.set_xlabel("Circular harmonic")
+    ax.set_ylabel("Amplitude")
+    ax.set_xticks(range(1, 11))
+    ax.grid(alpha=0.25)
+    ax.legend()
+    ax.set_title(f"Non-uniformity of fractional-turn increments at N={largest_size:,}")
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
+def save_phase_reset_plot(summary: pd.DataFrame, output_path: Path) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5), sharey=True)
+    for ax, model in zip(axes, CONTROL_MODELS):
+        model_data = summary[summary["model"] == model.value]
+        for condition, group in model_data.groupby("condition", sort=False):
+            group = group.sort_values("sample_size")
+            x = group["sample_size"].to_numpy(dtype=float)
+            mean = group["corrected_mi_mean"].to_numpy(dtype=float)
+            lower = group["corrected_mi_ci_lower"].to_numpy(dtype=float)
+            upper = group["corrected_mi_ci_upper"].to_numpy(dtype=float)
+            ax.plot(x, mean, marker="o", label=condition)
+            ax.fill_between(x, lower, upper, alpha=0.13)
+        ax.axhline(0.0, color="black", linewidth=0.8)
+        ax.set_xscale("log")
+        ax.set_xlabel("Spins per run")
+        ax.set_title(model.value)
+        ax.grid(alpha=0.25)
+    axes[0].set_ylabel("Bias-corrected lag-1 MI (bits)")
+    axes[1].legend()
+    fig.suptitle("State inheritance and reset-definition robustness")
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
+def run_phase_kernel_diagnostics(
+    wheel: Wheel,
+    players: list[Player],
+    base_config: SimulationConfig,
+    sample_sizes: list[int],
+    n_replicates: int,
+    output_root: Path,
+    progress_callback: ProgressCallback | None = None,
+    phase_bins: int = 40,
+    max_harmonic: int = 10,
+) -> pd.DataFrame:
+    """Diagnose the increment kernel and test reset-definition robustness."""
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "experiment": "fractional-turn phase-kernel diagnostics",
+        "master_seed": base_config.seed,
+        "sample_sizes": sample_sizes,
+        "n_replicates": n_replicates,
+        "phase_bins": phase_bins,
+        "max_harmonic": max_harmonic,
+        "hypothesis": (
+            "Non-uniform fractional stopping distance modulo one turn lets "
+            "the inherited stop angle predict the next result."
+        ),
+        "prior_result": (
+            "Randomizing player order did not remove the high-N MI plateau; "
+            "continuous state reset did remove it."
+        ),
+        "predictions": [
+            "Inherited Model 2/3 retain positive corrected lag-1 MI.",
+            "Both continuous and sector-center resets approach zero MI.",
+            "Increment-kernel harmonics expose departures from uniform phase.",
+        ],
+        "conditions": [
+            {
+                "model": model.value,
+                "condition": condition,
+                "state_mode": state_mode.value,
+            }
+            for model, condition, state_mode in PHASE_DIAGNOSTIC_CONDITIONS
+        ],
+        "angle_units": (
+            "Simulation uses turns only. Complex circular conversion is "
+            "confined to the analysis-only spinner_phase module."
+        ),
+        "parameters": "Illustrative, not fitted to a physical wheel.",
+    }
+    (output_root / "phase_manifest.json").write_text(
+        json.dumps(manifest, indent=2),
+        encoding="utf-8",
+    )
+    schedule = build_phase_diagnostic_seed_schedule(
+        base_config.seed,
+        sample_sizes,
+        n_replicates,
+    )
+    schedule.to_csv(output_root / "phase_seed_manifest.csv", index=False)
+
+    results_rows: list[dict] = []
+    histogram_rows: list[pd.DataFrame] = []
+    harmonic_rows: list[pd.DataFrame] = []
+    results_path = output_root / "phase_results.csv"
+    wrote_header = False
+    total_runs = len(schedule)
+    emit_progress(
+        progress_callback,
+        phase="phase-kernel",
+        completed=0,
+        total=total_runs,
+        detail="starting mechanism diagnostics",
+    )
+
+    for completed, scheduled in enumerate(schedule.itertuples(index=False), 1):
+        config = SimulationConfig(
+            model=ModelLevel(scheduled.model),
+            n_spins=int(scheduled.sample_size),
+            initial_sector=base_config.initial_sector,
+            seed=int(scheduled.seed),
+            shared_omega_mean=base_config.shared_omega_mean,
+            shared_omega_sd=base_config.shared_omega_sd,
+            player_order=PlayerOrder.FIXED_CYCLE,
+            state_mode=StateMode(scheduled.state_mode),
+        )
+        started_at = time.perf_counter()
+        df = simulate(wheel, players, config)
+        runtime_seconds = time.perf_counter() - started_at
+        mi = corrected_mutual_information_lag1(df["result"])
+        all_harmonics = phase_harmonics(
+            df["delta_turns"],
+            max_harmonic=max_harmonic,
+        )
+        row = {
+            "sample_size": config.n_spins,
+            "replicate": int(scheduled.replicate),
+            "model": config.model.value,
+            "condition": str(scheduled.condition),
+            "state_mode": config.state_mode.value,
+            "seed": config.seed,
+            "raw_mi_bits": mi["raw_bits"],
+            "mi_bias_estimate_bits": mi["bias_estimate_bits"],
+            "corrected_mi_bits": mi["corrected_bits"],
+            "phase_harmonic_1_amplitude": float(
+                all_harmonics.loc[
+                    all_harmonics["harmonic"] == 1,
+                    "amplitude",
+                ].iloc[0]
+            ),
+            "runtime_seconds": runtime_seconds,
+        }
+        results_rows.append(row)
+        pd.DataFrame([row]).to_csv(
+            results_path,
+            mode="w" if not wrote_header else "a",
+            header=not wrote_header,
+            index=False,
+        )
+        wrote_header = True
+
+        if scheduled.condition == "inherit":
+            for player_name, player_df in [
+                ("all", df),
+                *list(df.groupby("player", sort=True)),
+            ]:
+                histogram = phase_histogram(
+                    player_df["delta_turns"],
+                    n_bins=phase_bins,
+                )
+                histogram.insert(0, "player", player_name)
+                histogram.insert(0, "model", config.model.value)
+                histogram.insert(0, "replicate", int(scheduled.replicate))
+                histogram.insert(0, "sample_size", config.n_spins)
+                histogram_rows.append(histogram)
+
+                harmonics = phase_harmonics(
+                    player_df["delta_turns"],
+                    max_harmonic=max_harmonic,
+                )
+                harmonics.insert(0, "player", player_name)
+                harmonics.insert(0, "model", config.model.value)
+                harmonics.insert(0, "replicate", int(scheduled.replicate))
+                harmonics.insert(0, "sample_size", config.n_spins)
+                harmonic_rows.append(harmonics)
+
+        emit_progress(
+            progress_callback,
+            phase="phase-kernel",
+            completed=completed,
+            total=total_runs,
+            model=config.model.value,
+            detail=(
+                f"{scheduled.condition} N={config.n_spins:,} "
+                f"replicate={scheduled.replicate}/{n_replicates}"
+            ),
+        )
+
+    results = pd.DataFrame(results_rows)
+    results.to_csv(results_path, index=False)
+    summary = summarize_phase_diagnostics(results)
+    summary.to_csv(output_root / "phase_summary.csv", index=False)
+    histograms = pd.concat(histogram_rows, ignore_index=True)
+    harmonics = pd.concat(harmonic_rows, ignore_index=True)
+    histograms.to_csv(output_root / "phase_histograms.csv", index=False)
+    harmonics.to_csv(output_root / "phase_harmonics.csv", index=False)
+    save_phase_kernel_histogram_plot(
+        histograms,
+        output_root / "phase_kernel.png",
+    )
+    save_phase_harmonics_plot(
+        harmonics,
+        output_root / "phase_harmonics.png",
+    )
+    save_phase_reset_plot(summary, output_root / "phase_reset_mi.png")
+    write_phase_kernel_report(
+        output_root,
+        summary=summary,
+        master_seed=base_config.seed,
+        n_replicates=n_replicates,
+    )
+    return summary
+
+
+# ============================================================
 # Default experiment
 # ============================================================
 
@@ -2401,6 +2772,16 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--phase-kernel-diagnostics",
+        type=parse_sample_sizes,
+        metavar="N1,N2,...",
+        help=(
+            "Diagnose fractional stopping-distance kernels and compare "
+            "continuous versus sector-center state resets."
+        ),
+    )
+
+    parser.add_argument(
         "--replicates",
         type=positive_int,
         default=20,
@@ -2452,12 +2833,13 @@ def parse_args() -> argparse.Namespace:
             args.compare_all,
             args.sample_size_sweep,
             args.control_sweep,
+            args.phase_kernel_diagnostics,
         )
     )
     if selected_experiments > 1:
         parser.error(
-            "--compare-all, --sample-size-sweep, and --control-sweep "
-            "are mutually exclusive"
+            "--compare-all, --sample-size-sweep, --control-sweep, and "
+            "--phase-kernel-diagnostics are mutually exclusive"
         )
     return args
 
@@ -2485,6 +2867,35 @@ def main() -> None:
     )
 
     print(f"Resolved seed: {resolved_seed}")
+
+    if args.phase_kernel_diagnostics:
+        summary = run_phase_kernel_diagnostics(
+            wheel=wheel,
+            players=players,
+            base_config=base_config,
+            sample_sizes=args.phase_kernel_diagnostics,
+            n_replicates=args.replicates,
+            output_root=args.output,
+            progress_callback=progress_callback,
+        )
+        print("\n=== Fractional-turn phase-kernel diagnostics ===")
+        display_columns = [
+            "sample_size",
+            "model",
+            "condition",
+            "n_replicates",
+            "corrected_mi_mean",
+            "corrected_mi_ci_lower",
+            "corrected_mi_ci_upper",
+            "phase_harmonic_1_amplitude_mean",
+        ]
+        print(summary[display_columns].to_string(index=False))
+        report_path = args.output / "report.html"
+        print(f"\nOutputs written to: {args.output.resolve()}")
+        print(f"HTML report: {report_path.resolve()}")
+        if args.open_report:
+            open_report(report_path)
+        return
 
     if args.control_sweep:
         summary = run_dependency_control_sweep(
