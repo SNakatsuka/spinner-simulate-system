@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+.testdeps/
+pytest-of-root/
+spinner_output/
+spinner_comparison/
+*.py[cod]

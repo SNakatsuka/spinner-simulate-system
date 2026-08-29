@@ -11,6 +11,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from spinner_progress import (
+    ConsoleProgress,
+    ProgressCallback,
+    emit_progress,
+    progress_stride,
+)
+from spinner_report import (
+    open_report,
+    write_comparison_report,
+    write_model_report,
+)
+
 try:
     from scipy.stats import chisquare
 except ImportError:
@@ -38,6 +50,19 @@ N_SECTORS = 10
 #   turns / second^2
 #
 # Radians are intentionally not used internally.
+
+
+def stopping_distance_turns(
+    omega_turns_per_s: float,
+    friction_turns_per_s2: float,
+) -> float:
+    """Return stopping distance for constant angular deceleration."""
+
+    if omega_turns_per_s < 0:
+        raise ValueError("omega_turns_per_s must be >= 0")
+    if friction_turns_per_s2 <= 0:
+        raise ValueError("friction_turns_per_s2 must be > 0")
+    return omega_turns_per_s**2 / (2.0 * friction_turns_per_s2)
 
 
 # ============================================================
@@ -401,10 +426,7 @@ class LifeGameSpinner:
         omega0 = self.sample_omega(player)
         alpha = self.sample_friction()
 
-        delta_turns = (
-            omega0**2
-            / (2.0 * alpha)
-        )
+        delta_turns = stopping_distance_turns(omega0, alpha)
 
         signed_delta_turns = (
             player.direction
@@ -461,6 +483,7 @@ def simulate(
     wheel: Wheel,
     players: list[Player],
     config: SimulationConfig,
+    progress_callback: ProgressCallback | None = None,
 ) -> pd.DataFrame:
     if not players:
         raise ValueError("players must not be empty")
@@ -471,6 +494,16 @@ def simulate(
     )
 
     records: list[dict] = []
+
+    model_name = config.model.value
+    stride = progress_stride(config.n_spins)
+    emit_progress(
+        progress_callback,
+        phase="spins",
+        completed=0,
+        total=config.n_spins,
+        model=model_name,
+    )
 
     for spin_index in range(config.n_spins):
         player = players[
@@ -483,6 +516,16 @@ def simulate(
         record["model"] = config.model.value
 
         records.append(record)
+
+        completed = spin_index + 1
+        if completed % stride == 0 or completed == config.n_spins:
+            emit_progress(
+                progress_callback,
+                phase="spins",
+                completed=completed,
+                total=config.n_spins,
+                model=model_name,
+            )
 
     columns = [
         "spin",
@@ -854,6 +897,8 @@ def bootstrap_distribution_ci(
     n_bootstrap: int = 2_000,
     confidence: float = 0.95,
     seed: int = 12345,
+    progress_callback: ProgressCallback | None = None,
+    model: str | None = None,
 ) -> pd.DataFrame:
     """
     Non-parametric bootstrap confidence intervals for
@@ -875,6 +920,15 @@ def bootstrap_distribution_ci(
         dtype=float,
     )
 
+    stride = progress_stride(n_bootstrap)
+    emit_progress(
+        progress_callback,
+        phase="bootstrap",
+        completed=0,
+        total=n_bootstrap,
+        model=model,
+    )
+
     for b in range(n_bootstrap):
         bootstrap_sample = rng.choice(
             values,
@@ -888,6 +942,16 @@ def bootstrap_distribution_ci(
         )[1:]
 
         samples[b] = counts / n
+
+        completed = b + 1
+        if completed % stride == 0 or completed == n_bootstrap:
+            emit_progress(
+                progress_callback,
+                phase="bootstrap",
+                completed=completed,
+                total=n_bootstrap,
+                model=model,
+            )
 
     alpha = 1.0 - confidence
 
@@ -1016,6 +1080,36 @@ def save_transition_plot(
     plt.close(fig)
 
 
+def save_transition_deviation_plot(
+    matrix: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    """Plot P(next | current) minus the independent-uniform reference."""
+
+    deviation = matrix.to_numpy() - (1.0 / N_SECTORS)
+    limit = max(float(np.abs(deviation).max()), 1e-12)
+
+    fig, ax = plt.subplots(figsize=(8, 7))
+    image = ax.imshow(
+        deviation,
+        aspect="auto",
+        cmap="coolwarm",
+        vmin=-limit,
+        vmax=limit,
+    )
+    ax.set_xlabel("Next result")
+    ax.set_ylabel("Current result")
+    ax.set_title("Transition deviation from independent uniform")
+    ax.set_xticks(range(N_SECTORS))
+    ax.set_xticklabels(range(1, N_SECTORS + 1))
+    ax.set_yticks(range(N_SECTORS))
+    ax.set_yticklabels(range(1, N_SECTORS + 1))
+    fig.colorbar(image, ax=ax, label="P(next | current) - 0.1")
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
 def save_autocorrelation_plot(
     acf: pd.DataFrame,
     output_path: Path,
@@ -1051,6 +1145,31 @@ def save_autocorrelation_plot(
     plt.close(fig)
 
 
+def save_model_comparison_plot(
+    summary: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+
+    axes[0].bar(
+        summary["model"],
+        summary["lag1_mutual_information_bits"],
+    )
+    axes[0].set_title("Lag-1 mutual information")
+    axes[0].set_ylabel("Bits")
+
+    axes[1].bar(
+        summary["model"],
+        summary["max_abs_sector_probability_deviation"],
+    )
+    axes[1].set_title("Maximum sector probability deviation")
+    axes[1].set_ylabel("|P(sector) - 0.1|")
+
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
 # ============================================================
 # Reporting
 # ============================================================
@@ -1058,10 +1177,23 @@ def save_autocorrelation_plot(
 def run_analysis(
     df: pd.DataFrame,
     output_dir: Path,
+    progress_callback: ProgressCallback | None = None,
+    n_bootstrap: int = 2_000,
 ) -> dict:
     output_dir.mkdir(
         parents=True,
         exist_ok=True,
+    )
+
+    model_name = str(df["model"].iloc[0]) if not df.empty else None
+    analysis_steps = 5
+    emit_progress(
+        progress_callback,
+        phase="analysis",
+        completed=0,
+        total=analysis_steps,
+        model=model_name,
+        detail="statistics",
     )
 
     distribution = overall_distribution(df)
@@ -1071,16 +1203,34 @@ def run_analysis(
         df["result"],
         max_lag=20,
     )
+    emit_progress(
+        progress_callback,
+        phase="analysis",
+        completed=1,
+        total=analysis_steps,
+        model=model_name,
+        detail="bootstrap confidence intervals",
+    )
 
     bootstrap_ci = bootstrap_distribution_ci(
         df,
-        n_bootstrap=2_000,
+        n_bootstrap=n_bootstrap,
+        progress_callback=progress_callback,
+        model=model_name,
     )
 
     chi2 = chi_square_uniform(df)
 
     mi = mutual_information_lag1(
         df["result"]
+    )
+    emit_progress(
+        progress_callback,
+        phase="analysis",
+        completed=2,
+        total=analysis_steps,
+        model=model_name,
+        detail="writing tables",
     )
 
     distribution.to_csv(
@@ -1127,6 +1277,15 @@ def run_analysis(
             / f"transition_{safe_name}.csv"
         )
 
+    emit_progress(
+        progress_callback,
+        phase="analysis",
+        completed=3,
+        total=analysis_steps,
+        model=model_name,
+        detail="rendering plots",
+    )
+
     save_distribution_plot(
         distribution,
         output_dir / "distribution.png",
@@ -1135,6 +1294,11 @@ def run_analysis(
     save_transition_plot(
         transitions,
         output_dir / "transition_matrix.png",
+    )
+
+    save_transition_deviation_plot(
+        transitions,
+        output_dir / "transition_deviation.png",
     )
 
     save_autocorrelation_plot(
@@ -1156,6 +1320,35 @@ def run_analysis(
         index=False,
     )
 
+    emit_progress(
+        progress_callback,
+        phase="analysis",
+        completed=4,
+        total=analysis_steps,
+        model=model_name,
+        detail="building HTML report",
+    )
+
+    report_path = write_model_report(
+        output_dir,
+        model=model_name or "unknown model",
+        n_spins=len(df),
+        distribution=distribution,
+        player_distribution=players,
+        transition_matrix=transitions,
+        chi_square=chi2,
+        mutual_information_bits=mi,
+    )
+
+    emit_progress(
+        progress_callback,
+        phase="analysis",
+        completed=analysis_steps,
+        total=analysis_steps,
+        model=model_name,
+        detail="complete",
+    )
+
     return {
         "distribution": distribution,
         "player_distribution": players,
@@ -1164,6 +1357,7 @@ def run_analysis(
         "bootstrap_ci": bootstrap_ci,
         "chi_square": chi2,
         "mutual_information_bits": mi,
+        "report_path": report_path,
     }
 
 
@@ -1176,6 +1370,8 @@ def run_model_comparison(
     players: list[Player],
     base_config: SimulationConfig,
     output_root: Path,
+    progress_callback: ProgressCallback | None = None,
+    n_bootstrap: int = 2_000,
 ) -> pd.DataFrame:
     """
     Run MODEL_0 through MODEL_3 using the same nominal
@@ -1199,6 +1395,7 @@ def run_model_comparison(
             wheel=wheel,
             players=players,
             config=config,
+            progress_callback=progress_callback,
         )
 
         model_dir = (
@@ -1211,14 +1408,32 @@ def run_model_comparison(
             exist_ok=True,
         )
 
+        emit_progress(
+            progress_callback,
+            phase="output",
+            completed=0,
+            total=1,
+            model=model.value,
+            detail="writing spins.csv",
+        )
         df.to_csv(
             model_dir / "spins.csv",
             index=False,
+        )
+        emit_progress(
+            progress_callback,
+            phase="output",
+            completed=1,
+            total=1,
+            model=model.value,
+            detail="spins.csv written",
         )
 
         analysis = run_analysis(
             df,
             model_dir,
+            progress_callback=progress_callback,
+            n_bootstrap=n_bootstrap,
         )
 
         distribution = analysis["distribution"]
@@ -1253,6 +1468,12 @@ def run_model_comparison(
         / "model_comparison.csv",
         index=False,
     )
+
+    save_model_comparison_plot(
+        summary,
+        output_root / "model_comparison.png",
+    )
+    write_comparison_report(output_root, summary)
 
     return summary
 
@@ -1324,6 +1545,13 @@ def build_default_wheel() -> Wheel:
 # CLI
 # ============================================================
 
+def positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("value must be a positive integer")
+    return parsed
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -1334,7 +1562,7 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         "--spins",
-        type=int,
+        type=positive_int,
         default=100_000,
         help="Number of spins per model.",
     )
@@ -1378,11 +1606,31 @@ def parse_args() -> argparse.Namespace:
         help="Output directory.",
     )
 
+    parser.add_argument(
+        "--bootstrap-samples",
+        type=positive_int,
+        default=2_000,
+        help="Number of bootstrap resamples per model.",
+    )
+
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Suppress progress updates (final results are still printed).",
+    )
+
+    parser.add_argument(
+        "--open-report",
+        action="store_true",
+        help="Open the generated HTML report in the default browser.",
+    )
+
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    progress_callback = None if args.quiet else ConsoleProgress()
 
     players = build_default_players()
     wheel = build_default_wheel()
@@ -1407,6 +1655,8 @@ def main() -> None:
             players=players,
             base_config=base_config,
             output_root=args.output,
+            progress_callback=progress_callback,
+            n_bootstrap=args.bootstrap_samples,
         )
 
         print("\n=== Model comparison ===")
@@ -1421,22 +1671,46 @@ def main() -> None:
             f"{args.output.resolve()}"
         )
 
+        report_path = args.output / "report.html"
+        print(f"HTML report: {report_path.resolve()}")
+        if args.open_report:
+            open_report(report_path)
+
         return
 
     df = simulate(
         wheel=wheel,
         players=players,
         config=base_config,
+        progress_callback=progress_callback,
     )
 
+    emit_progress(
+        progress_callback,
+        phase="output",
+        completed=0,
+        total=1,
+        model=base_config.model.value,
+        detail="writing spins.csv",
+    )
     df.to_csv(
         args.output / "spins.csv",
         index=False,
+    )
+    emit_progress(
+        progress_callback,
+        phase="output",
+        completed=1,
+        total=1,
+        model=base_config.model.value,
+        detail="spins.csv written",
     )
 
     analysis = run_analysis(
         df,
         args.output,
+        progress_callback=progress_callback,
+        n_bootstrap=args.bootstrap_samples,
     )
 
     print("\n=== Distribution ===")
@@ -1462,6 +1736,11 @@ def main() -> None:
         f"\nOutputs written to: "
         f"{args.output.resolve()}"
     )
+
+    report_path = analysis["report_path"]
+    print(f"HTML report: {report_path.resolve()}")
+    if args.open_report:
+        open_report(report_path)
 
 
 if __name__ == "__main__":
