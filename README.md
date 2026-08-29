@@ -90,6 +90,28 @@ python spinner_sim.py \
 
 The MI report includes the raw plug-in estimate, its first-order finite-sample bias estimate, and the signed bias-corrected value. Equivalence is declared only when the empirical 95% interval lies completely inside the supplied bound.
 
+## Dependency cause controls
+
+Separate fixed player-cycle structure from physical state inheritance:
+
+```bash
+python spinner_sim.py \
+  --control-sweep 3000,10000,30000,100000 \
+  --replicates 20 \
+  --seed random \
+  --output spinner_controls \
+  --open-report
+```
+
+Model 2 and Model 3 are run under four conditions:
+
+- `fixed_inherit`: fixed A→B→C→D order with state inheritance;
+- `random_inherit`: independently sampled players with state inheritance;
+- `fixed_reset`: fixed player order with an independent uniform start turn before every spin;
+- `random_reset`: independently sampled players and independent uniform start turns.
+
+Player selection and state reset use separate control RNG streams, so enabling one control does not alter the other's random sequence. Every run has an independent recorded child seed and is checkpointed to CSV.
+
 ## Test
 
 ```bash

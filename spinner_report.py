@@ -170,6 +170,10 @@ def write_sweep_report(
         output_root / "sweep.png",
         "Finite-sample decay, confidence bands, rejection rate, and possible plateaus",
     )
+    high_n_figure = _figure(
+        output_root / "sweep_high_n.png",
+        "High-N zoom of bias-corrected mutual information",
+    )
     body = f"""
     <h1>Repeated sample-size experiment</h1>
     <p class="subtitle">Distinguishing finite-sample noise from persistent model structure</p>
@@ -180,6 +184,7 @@ def write_sweep_report(
       <div class="card"><span>Equivalence bounds</span><strong style="font-size:1rem">{threshold_text}</strong></div>
     </div>
     <section><h2>Convergence diagnostics</h2><div class="plots">{figure}</div></section>
+    <section><h2>Residual plateau</h2><div class="plots">{high_n_figure}</div></section>
     <section><h2>Aggregated results</h2>{summary.to_html(index=False, float_format=lambda x: f'{x:.7g}')}</section>
     <section><h2>Data files</h2>
       <ul>
@@ -194,6 +199,54 @@ def write_sweep_report(
     report_path = output_root / "report.html"
     report_path.write_text(
         _document("Repeated spinner sample-size experiment", body),
+        encoding="utf-8",
+    )
+    return report_path
+
+
+def write_control_report(
+    output_root: Path,
+    *,
+    summary: pd.DataFrame,
+    master_seed: int,
+    n_replicates: int,
+) -> Path:
+    figure = _figure(
+        output_root / "control_mi.png",
+        "Player-order and state-inheritance cause controls",
+    )
+    body = f"""
+    <h1>Dependency cause controls</h1>
+    <p class="subtitle">Separating player-order structure from physical state inheritance</p>
+    <div class="cards">
+      <div class="card"><span>Master seed</span><strong>{master_seed}</strong></div>
+      <div class="card"><span>Replicates per condition</span><strong>{n_replicates}</strong></div>
+      <div class="card"><span>Models</span><strong>Model 2 / Model 3</strong></div>
+      <div class="card"><span>Conditions</span><strong>4</strong></div>
+    </div>
+    <section><h2>Cause decomposition</h2><div class="plots">{figure}</div></section>
+    <section><h2>Aggregated results</h2>{summary.to_html(index=False, float_format=lambda x: f'{x:.7g}')}</section>
+    <section><h2>Interpretation guide</h2>
+      <ul>
+        <li><strong>fixed_inherit:</strong> complete current effect.</li>
+        <li><strong>random_inherit:</strong> removes fixed player-cycle structure.</li>
+        <li><strong>fixed_reset:</strong> removes physical state inheritance.</li>
+        <li><strong>random_reset:</strong> removes both mechanisms.</li>
+      </ul>
+    </section>
+    <section><h2>Data files</h2>
+      <ul>
+        <li><a href="control_results.csv">Every completed control run</a></li>
+        <li><a href="control_summary.csv">Aggregated confidence intervals</a></li>
+        <li><a href="control_seed_manifest.csv">Independent child-seed schedule</a></li>
+        <li><a href="control_manifest.json">Control definitions and configuration</a></li>
+      </ul>
+    </section>
+    <section><p class="note">Reset mode redraws start_turn independently and uniformly from [0, 1) before each spin. Player selection and state reset use control RNG streams separate from the spinner's physical RNG. Parameters remain illustrative rather than measured.</p></section>
+    """
+    report_path = output_root / "report.html"
+    report_path.write_text(
+        _document("Spinner dependency cause controls", body),
         encoding="utf-8",
     )
     return report_path
