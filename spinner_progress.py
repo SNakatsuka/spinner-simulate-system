@@ -34,6 +34,7 @@ class ConsoleProgress:
         self._started_at: dict[tuple[str | None, str], float] = {}
         self._last_percent: dict[tuple[str | None, str], int] = {}
         self._active_key: tuple[str | None, str] | None = None
+        self._rendered_width = 0
 
     @staticmethod
     def _duration(seconds: float) -> str:
@@ -62,6 +63,7 @@ class ConsoleProgress:
 
         if is_tty and self._active_key not in (None, key):
             self.stream.write("\n")
+            self._rendered_width = 0
 
         elapsed = now - self._started_at[key]
         eta = "--:--"
@@ -80,10 +82,16 @@ class ConsoleProgress:
         )
 
         if is_tty:
-            self.stream.write("\r\033[2K" + line)
+            # A carriage return plus explicit padding works in classic
+            # Windows PowerShell, where ANSI erase-line sequences may be
+            # printed literally instead of being interpreted.
+            width = max(self._rendered_width, len(line))
+            self.stream.write("\r" + line.ljust(width))
+            self._rendered_width = width
             if event.completed >= event.total:
                 self.stream.write("\n")
                 self._active_key = None
+                self._rendered_width = 0
             else:
                 self._active_key = key
         else:

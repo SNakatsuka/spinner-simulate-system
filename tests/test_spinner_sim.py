@@ -100,6 +100,36 @@ def test_console_progress_shows_completion() -> None:
     assert "done" in output
 
 
+def test_console_progress_does_not_emit_ansi_erase_sequences() -> None:
+    class TtyBuffer(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    stream = TtyBuffer()
+    progress = ConsoleProgress(stream=stream)
+    progress(
+        ProgressEvent(
+            phase="analysis",
+            completed=4,
+            total=5,
+            model="model0",
+            detail="building HTML report",
+        )
+    )
+    progress(
+        ProgressEvent(
+            phase="analysis",
+            completed=5,
+            total=5,
+            model="model0",
+            detail="complete",
+        )
+    )
+    output = stream.getvalue()
+    assert "\x1b[2K" not in output
+    assert output.endswith("\n")
+
+
 def test_analysis_generates_self_contained_html_report(tmp_path: Path) -> None:
     config = SimulationConfig(model=ModelLevel.MODEL_3, n_spins=100, seed=2)
     results = simulate(build_default_wheel(), build_default_players(), config)
