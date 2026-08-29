@@ -4,4 +4,5 @@ __pycache__/
 pytest-of-root/
 spinner_output/
 spinner_comparison/
+spinner_*/
 *.py[cod]

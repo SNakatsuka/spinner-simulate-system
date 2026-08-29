@@ -82,6 +82,10 @@ def write_model_report(
     transition_matrix: pd.DataFrame,
     chi_square: dict,
     mutual_information_bits: float,
+    mutual_information_bias_bits: float,
+    corrected_mutual_information_bits: float,
+    transition_test: dict,
+    seed: int | None,
 ) -> Path:
     """Create a self-contained, browser-friendly model report."""
 
@@ -104,16 +108,20 @@ def write_model_report(
     <p class="subtitle">Reproducible simulation results and diagnostics</p>
     <div class="cards">
       <div class="card"><span>Spins</span><strong>{n_spins:,}</strong></div>
+      <div class="card"><span>Seed</span><strong>{seed if seed is not None else 'not recorded'}</strong></div>
       <div class="card"><span>Chi-square</span><strong>{_number(chi_square.get('statistic'))}</strong></div>
       <div class="card"><span>Chi-square p-value</span><strong>{_number(chi_square.get('p_value'))}</strong></div>
-      <div class="card"><span>Lag-1 MI (bits)</span><strong>{_number(mutual_information_bits)}</strong></div>
+      <div class="card"><span>Raw lag-1 MI (bits)</span><strong>{_number(mutual_information_bits)}</strong></div>
+      <div class="card"><span>Estimated MI bias</span><strong>{_number(mutual_information_bias_bits)}</strong></div>
+      <div class="card"><span>Bias-corrected MI</span><strong>{_number(corrected_mutual_information_bits)}</strong></div>
+      <div class="card"><span>Transition nominal p-value</span><strong>{_number(transition_test.get('p_value'))}</strong></div>
       <div class="card"><span>Maximum |P−0.1|</span><strong>{_number(max_deviation)}</strong></div>
     </div>
     <section><h2>Visual diagnostics</h2><div class="plots">{plots}</div></section>
     <section><h2>Sector distribution</h2>{distribution.to_html(index=False, float_format=lambda x: f'{x:.6f}')}</section>
     <section><h2>Player distribution</h2>{player_table.to_html(float_format=lambda x: f'{x:.6f}')}</section>
     <section><h2>Transition matrix</h2>{transition_matrix.to_html(float_format=lambda x: f'{x:.5f}')}</section>
-    <section><p class="note">The ordinary bootstrap treats observations as IID. Sector-label autocorrelation is a diagnostic, not circular statistics. Physical parameters are illustrative rather than measured values.</p></section>
+    <section><p class="note">The ordinary bootstrap treats observations as IID. The transition likelihood-ratio p-value is nominal because adjacent pairs overlap. Sector-label autocorrelation is a diagnostic, not circular statistics. Physical parameters are illustrative rather than measured values.</p></section>
     """
     report_path = output_dir / "report.html"
     report_path.write_text(_document(f"{model} spinner report", body), encoding="utf-8")
@@ -135,6 +143,59 @@ def write_comparison_report(output_root: Path, summary: pd.DataFrame) -> Path:
     """
     report_path = output_root / "report.html"
     report_path.write_text(_document("Spinner model comparison", body), encoding="utf-8")
+    return report_path
+
+
+def write_sweep_report(
+    output_root: Path,
+    *,
+    summary: pd.DataFrame,
+    master_seed: int,
+    n_replicates: int,
+    mi_equivalence_threshold_bits: float | None,
+    deviation_equivalence_threshold: float | None,
+) -> Path:
+    thresholds = []
+    if mi_equivalence_threshold_bits is not None:
+        thresholds.append(
+            f"MI equivalence threshold: ±{mi_equivalence_threshold_bits:g} bits"
+        )
+    if deviation_equivalence_threshold is not None:
+        thresholds.append(
+            "Maximum-deviation equivalence threshold: "
+            f"{deviation_equivalence_threshold:g}"
+        )
+    threshold_text = "<br>".join(map(html.escape, thresholds)) or "Not specified"
+    figure = _figure(
+        output_root / "sweep.png",
+        "Finite-sample decay, confidence bands, rejection rate, and possible plateaus",
+    )
+    body = f"""
+    <h1>Repeated sample-size experiment</h1>
+    <p class="subtitle">Distinguishing finite-sample noise from persistent model structure</p>
+    <div class="cards">
+      <div class="card"><span>Master seed</span><strong>{master_seed}</strong></div>
+      <div class="card"><span>Replicates per N</span><strong>{n_replicates}</strong></div>
+      <div class="card"><span>Sample sizes</span><strong>{summary['sample_size'].nunique()}</strong></div>
+      <div class="card"><span>Equivalence bounds</span><strong style="font-size:1rem">{threshold_text}</strong></div>
+    </div>
+    <section><h2>Convergence diagnostics</h2><div class="plots">{figure}</div></section>
+    <section><h2>Aggregated results</h2>{summary.to_html(index=False, float_format=lambda x: f'{x:.7g}')}</section>
+    <section><h2>Data files</h2>
+      <ul>
+        <li><a href="sweep_results.csv">Every run and resolved seed</a></li>
+        <li><a href="sweep_summary.csv">Aggregated confidence intervals</a></li>
+        <li><a href="seed_manifest.csv">Independent child-seed schedule</a></li>
+        <li><a href="experiment_manifest.json">Complete experiment configuration</a></li>
+      </ul>
+    </section>
+    <section><p class="note">Confidence intervals are empirical quantiles across independent replicates. Model 0 supplies an empirical null baseline. Equivalence is reported only when an explicit practical threshold is supplied. The first-order MI bias approximation can be inaccurate for sparse 10×10 tables at small N. Transition likelihood-ratio p-values remain nominal because adjacent pairs overlap.</p></section>
+    """
+    report_path = output_root / "report.html"
+    report_path.write_text(
+        _document("Repeated spinner sample-size experiment", body),
+        encoding="utf-8",
+    )
     return report_path
 
 

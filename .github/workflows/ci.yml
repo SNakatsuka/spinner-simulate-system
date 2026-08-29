@@ -1,0 +1,48 @@
+name: Test and smoke report
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "codex/**"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: python -m pip install -e ".[test]"
+
+      - name: Test
+        run: python -m pytest
+
+      - name: Generate smoke report
+        if: matrix.python-version == '3.12'
+        run: >-
+          python spinner_sim.py
+          --sample-size-sweep 100,300
+          --replicates 2
+          --seed 12345
+          --output ci-sweep
+          --quiet
+
+      - name: Upload smoke report
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spinner-sweep-report
+          path: ci-sweep/
+          if-no-files-found: error
