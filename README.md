@@ -112,6 +112,35 @@ Model 2 and Model 3 are run under four conditions:
 
 Player selection and state reset use separate control RNG streams, so enabling one control does not alter the other's random sequence. Every run has an independent recorded child seed and is checkpointed to CSV.
 
+## Fractional-turn mechanism diagnostics
+
+After the dependency controls, inspect why inherited state carries predictive
+information:
+
+```bash
+python spinner_sim.py \
+  --phase-kernel-diagnostics 3000,10000,30000,100000 \
+  --replicates 20 \
+  --seed random \
+  --output spinner_phase_kernel \
+  --open-report
+```
+
+This experiment records the research hypothesis and prior result in
+`phase_manifest.json`, then produces:
+
+- fractional stopping-distance (`delta_turns % 1`) histograms for Models 1–3;
+- circular harmonic amplitudes by model and player;
+- lag-1 MI under inherited state, continuous-uniform reset, and uniformly
+  selected sector-center reset;
+- replayable per-run results, child seeds, charts, and a self-contained HTML
+  research report.
+
+The sector-center reset is a robustness control for Model 3, whose inherited
+states lie on sector centers after clicker capture. Circular Fourier conversion
+is confined to the analysis-only `spinner_phase.py`; the simulation core still
+stores and evolves all angles in turns without radian conversion.
+
 ## Test
 
 ```bash
@@ -120,4 +149,4 @@ pytest
 
 GitHub Actions runs the suite on Python 3.11 and 3.12 for every pull request. It also uploads a small sample-size-sweep HTML report as the `spinner-sweep-report` workflow artifact.
 
-The suite checks turn normalization, sector mapping, stopping distance, reproducibility, Model 0 uniformity, transition normalization, progress completion, HTML reporting, numerical edge cases, and the no-radians core constraint.
+The suite checks turn normalization, sector mapping, stopping distance, reproducibility, Model 0 uniformity, transition normalization, progress completion, HTML reporting, phase diagnostics, numerical edge cases, and the no-radians core constraint.

@@ -23,4 +23,4 @@ testpaths = ["tests"]
 addopts = "-q"
 
 [tool.setuptools]
-py-modules = ["spinner_sim", "spinner_progress", "spinner_report"]
+py-modules = ["spinner_sim", "spinner_progress", "spinner_report", "spinner_phase"]

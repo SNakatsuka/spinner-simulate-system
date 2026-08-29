@@ -252,6 +252,108 @@ def write_control_report(
     return report_path
 
 
+def write_phase_kernel_report(
+    output_root: Path,
+    *,
+    summary: pd.DataFrame,
+    master_seed: int,
+    n_replicates: int,
+) -> Path:
+    """Write a self-contained report for the mechanism diagnostic experiment."""
+
+    largest_size = int(summary["sample_size"].max())
+    high_n = summary[summary["sample_size"] == largest_size].copy()
+    high_n = high_n[
+        [
+            "model",
+            "condition",
+            "n_replicates",
+            "corrected_mi_mean",
+            "corrected_mi_ci_lower",
+            "corrected_mi_ci_upper",
+            "phase_harmonic_1_amplitude_mean",
+        ]
+    ]
+    inherited = high_n[high_n["condition"] == "inherit"]
+    model2_mi = inherited.loc[
+        inherited["model"] == "model2",
+        "corrected_mi_mean",
+    ]
+    model3_mi = inherited.loc[
+        inherited["model"] == "model3",
+        "corrected_mi_mean",
+    ]
+    observed = []
+    if not model2_mi.empty:
+        observed.append(
+            f"Model 2 inherited-state corrected MI: {model2_mi.iloc[0]:.7g} bits."
+        )
+    if not model3_mi.empty:
+        observed.append(
+            f"Model 3 inherited-state corrected MI: {model3_mi.iloc[0]:.7g} bits."
+        )
+    observed_html = "".join(f"<li>{html.escape(item)}</li>" for item in observed)
+    plots = "".join(
+        [
+            _figure(
+                output_root / "phase_kernel.png",
+                "Fractional stopping-distance distributions in turns",
+            ),
+            _figure(
+                output_root / "phase_harmonics.png",
+                "Circular Fourier amplitudes of the increment kernel",
+            ),
+            _figure(
+                output_root / "phase_reset_mi.png",
+                "Inherited state versus continuous and sector-center resets",
+            ),
+        ]
+    )
+    body = f"""
+    <h1>Fractional-turn phase-kernel diagnostics</h1>
+    <p class="subtitle">Mechanism analysis following the dependency-control experiment</p>
+    <div class="cards">
+      <div class="card"><span>Master seed</span><strong>{master_seed}</strong></div>
+      <div class="card"><span>Replicates per condition</span><strong>{n_replicates}</strong></div>
+      <div class="card"><span>Largest sample</span><strong>{largest_size:,}</strong></div>
+      <div class="card"><span>Angular unit</span><strong>turn</strong></div>
+    </div>
+    <section><h2>Question and hypothesis</h2>
+      <p><strong>Question:</strong> Why does lag-1 dependence survive player-order randomization but disappear when the angular state is reset?</p>
+      <p><strong>Hypothesis:</strong> The stopping distance modulo one turn is not uniform. Adding that increment to the inherited stopping angle therefore forms a non-uniform circular transition kernel.</p>
+      <p><strong>Predictions:</strong> inherited Model 2/3 should retain corrected MI; both continuous reset and uniformly selected sector-center reset should approach zero. Harmonic amplitudes quantify non-uniformity of the increment phase.</p>
+    </section>
+    <section><h2>Diagnostics</h2><div class="plots">{plots}</div></section>
+    <section><h2>Largest-N observations</h2><ul>{observed_html}</ul>
+      {high_n.to_html(index=False, float_format=lambda x: f'{x:.7g}')}
+    </section>
+    <section><h2>Research history</h2>
+      <ol>
+        <li>Sample-size sweeps found a corrected-MI plateau in Models 2/3 despite nearly uniform marginal sector probabilities.</li>
+        <li>Player-order controls falsified the initial fixed-cycle explanation.</li>
+        <li>State reset removed the plateau, motivating this increment-kernel analysis.</li>
+      </ol>
+    </section>
+    <section><h2>Data and reproducibility</h2>
+      <ul>
+        <li><a href="phase_results.csv">Every completed diagnostic run</a></li>
+        <li><a href="phase_summary.csv">Aggregated MI and confidence intervals</a></li>
+        <li><a href="phase_histograms.csv">Increment-phase histograms by player</a></li>
+        <li><a href="phase_harmonics.csv">Circular harmonic amplitudes by player</a></li>
+        <li><a href="phase_seed_manifest.csv">Independent child-seed schedule</a></li>
+        <li><a href="phase_manifest.json">Hypothesis, predictions, and configuration</a></li>
+      </ul>
+    </section>
+    <section><p class="note">The complex Fourier representation is used only in the analysis layer; the simulation core remains turn-based. Confidence intervals are empirical replicate quantiles. These diagnostics establish consistency with a mechanism, not proof of a uniquely identified physical cause. Parameters are illustrative rather than measured.</p></section>
+    """
+    report_path = output_root / "report.html"
+    report_path.write_text(
+        _document("Fractional-turn phase-kernel diagnostics", body),
+        encoding="utf-8",
+    )
+    return report_path
+
+
 def open_report(report_path: Path) -> bool:
     """Open a report in the default browser without failing headless runs."""
 
