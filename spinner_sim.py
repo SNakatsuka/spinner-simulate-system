@@ -22,6 +22,7 @@ from spinner_progress import (
 )
 from spinner_report import (
     open_report,
+    write_control_report,
     write_comparison_report,
     write_model_report,
     write_sweep_report,
@@ -40,6 +41,8 @@ except ImportError:
 # ============================================================
 
 N_SECTORS = 10
+PLAYER_CONTROL_STREAM_ID = 1
+STATE_CONTROL_STREAM_ID = 2
 
 # IMPORTANT:
 # All angular quantities are represented in turns.
@@ -98,6 +101,16 @@ class ModelLevel(str, Enum):
     MODEL_1 = "model1"
     MODEL_2 = "model2"
     MODEL_3 = "model3"
+
+
+class PlayerOrder(str, Enum):
+    FIXED_CYCLE = "fixed_cycle"
+    RANDOM = "random"
+
+
+class StateMode(str, Enum):
+    INHERIT = "inherit"
+    RESET_UNIFORM = "reset_uniform"
 
 
 @dataclass(frozen=True)
@@ -190,6 +203,9 @@ class SimulationConfig:
     # Used by MODEL_1, where all players share one distribution.
     shared_omega_mean: float = 6.0
     shared_omega_sd: float = 0.6
+
+    player_order: PlayerOrder = PlayerOrder.FIXED_CYCLE
+    state_mode: StateMode = StateMode.INHERIT
 
     def __post_init__(self):
         if self.n_spins <= 0:
@@ -502,6 +518,12 @@ def simulate(
     records: list[dict] = []
 
     model_name = config.model.value
+    player_rng = np.random.default_rng(
+        np.random.SeedSequence([config.seed, PLAYER_CONTROL_STREAM_ID])
+    )
+    state_rng = np.random.default_rng(
+        np.random.SeedSequence([config.seed, STATE_CONTROL_STREAM_ID])
+    )
     stride = progress_stride(config.n_spins)
     emit_progress(
         progress_callback,
@@ -512,9 +534,13 @@ def simulate(
     )
 
     for spin_index in range(config.n_spins):
-        player = players[
-            spin_index % len(players)
-        ]
+        if config.state_mode == StateMode.RESET_UNIFORM:
+            spinner.theta = float(state_rng.random())
+
+        if config.player_order == PlayerOrder.RANDOM:
+            player = players[int(player_rng.integers(0, len(players)))]
+        else:
+            player = players[spin_index % len(players)]
 
         record = spinner.spin(player)
 
@@ -1332,6 +1358,43 @@ def save_sweep_plot(
     plt.close(fig)
 
 
+def save_sweep_high_n_plot(
+    summary: pd.DataFrame,
+    output_path: Path,
+    n_points: int = 3,
+) -> None:
+    """Zoom into the largest sample sizes where a small plateau may remain."""
+
+    selected_sizes = sorted(summary["sample_size"].unique())[-n_points:]
+    selected = summary[summary["sample_size"].isin(selected_sizes)]
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    for model, group in selected.groupby("model", sort=False):
+        group = group.sort_values("sample_size")
+        x = group["sample_size"].to_numpy(dtype=float)
+        mean = group["corrected_mi_mean"].to_numpy(dtype=float)
+        lower = group["corrected_mi_ci_lower"].to_numpy(dtype=float)
+        upper = group["corrected_mi_ci_upper"].to_numpy(dtype=float)
+        ax.plot(x, mean, marker="o", label=model)
+        ax.fill_between(x, lower, upper, alpha=0.16)
+
+    ax.axhline(0.0, color="black", linewidth=0.9)
+    if "mi_equivalence_threshold_bits" in selected:
+        threshold = float(
+            selected["mi_equivalence_threshold_bits"].dropna().iloc[0]
+        )
+        ax.axhline(threshold, linestyle="--", color="black", linewidth=1)
+        ax.axhline(-threshold, linestyle="--", color="black", linewidth=1)
+    ax.set_xscale("log")
+    ax.set_xlabel("Spins per run")
+    ax.set_ylabel("Bias-corrected MI (bits)")
+    ax.set_title("High-N zoom: residual dependence plateau")
+    ax.grid(alpha=0.25)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
 # ============================================================
 # Reporting
 # ============================================================
@@ -1564,6 +1627,8 @@ def run_model_comparison(
             seed=base_config.seed,
             shared_omega_mean=base_config.shared_omega_mean,
             shared_omega_sd=base_config.shared_omega_sd,
+            player_order=base_config.player_order,
+            state_mode=base_config.state_mode,
         )
 
         df = simulate(
@@ -1776,6 +1841,8 @@ def run_sample_size_sweep(
         "initial_sector": base_config.initial_sector,
         "shared_omega_mean_turns_per_s": base_config.shared_omega_mean,
         "shared_omega_sd_turns_per_s": base_config.shared_omega_sd,
+        "player_order": base_config.player_order.value,
+        "state_mode": base_config.state_mode.value,
         "mi_equivalence_threshold_bits": mi_equivalence_threshold_bits,
         "deviation_equivalence_threshold": deviation_equivalence_threshold,
         "notes": (
@@ -1816,6 +1883,8 @@ def run_sample_size_sweep(
             seed=int(scheduled.seed),
             shared_omega_mean=base_config.shared_omega_mean,
             shared_omega_sd=base_config.shared_omega_sd,
+            player_order=base_config.player_order,
+            state_mode=base_config.state_mode,
         )
         started_at = time.perf_counter()
         df = simulate(wheel, players, config)
@@ -1881,6 +1950,7 @@ def run_sample_size_sweep(
     )
     summary.to_csv(output_root / "sweep_summary.csv", index=False)
     save_sweep_plot(summary, output_root / "sweep.png")
+    save_sweep_high_n_plot(summary, output_root / "sweep_high_n.png")
     write_sweep_report(
         output_root,
         summary=summary,
@@ -1888,6 +1958,261 @@ def run_sample_size_sweep(
         n_replicates=n_replicates,
         mi_equivalence_threshold_bits=mi_equivalence_threshold_bits,
         deviation_equivalence_threshold=deviation_equivalence_threshold,
+    )
+    return summary
+
+
+# ============================================================
+# Dependency cause controls
+# ============================================================
+
+CONTROL_CONDITIONS: tuple[
+    tuple[str, PlayerOrder, StateMode],
+    ...,
+] = (
+    ("fixed_inherit", PlayerOrder.FIXED_CYCLE, StateMode.INHERIT),
+    ("random_inherit", PlayerOrder.RANDOM, StateMode.INHERIT),
+    ("fixed_reset", PlayerOrder.FIXED_CYCLE, StateMode.RESET_UNIFORM),
+    ("random_reset", PlayerOrder.RANDOM, StateMode.RESET_UNIFORM),
+)
+
+CONTROL_MODELS = (ModelLevel.MODEL_2, ModelLevel.MODEL_3)
+
+
+def build_control_seed_schedule(
+    master_seed: int,
+    sample_sizes: list[int],
+    n_replicates: int,
+) -> pd.DataFrame:
+    if not sample_sizes or any(size <= 1 for size in sample_sizes):
+        raise ValueError("sample sizes must contain integers greater than 1")
+    if n_replicates <= 0:
+        raise ValueError("n_replicates must be > 0")
+
+    total = (
+        len(sample_sizes)
+        * n_replicates
+        * len(CONTROL_MODELS)
+        * len(CONTROL_CONDITIONS)
+    )
+    children = np.random.SeedSequence(master_seed).spawn(total)
+    rows = []
+    child_index = 0
+    for sample_size in sample_sizes:
+        for replicate in range(1, n_replicates + 1):
+            for model in CONTROL_MODELS:
+                for condition, player_order, state_mode in CONTROL_CONDITIONS:
+                    seed = int(
+                        children[child_index].generate_state(
+                            1,
+                            dtype=np.uint64,
+                        )[0]
+                    )
+                    rows.append(
+                        {
+                            "sample_size": sample_size,
+                            "replicate": replicate,
+                            "model": model.value,
+                            "condition": condition,
+                            "player_order": player_order.value,
+                            "state_mode": state_mode.value,
+                            "seed": seed,
+                        }
+                    )
+                    child_index += 1
+    return pd.DataFrame(rows)
+
+
+def summarize_control_sweep(results: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    metrics = {
+        "raw_mi_bits": "raw_mi",
+        "corrected_mi_bits": "corrected_mi",
+        "max_abs_sector_probability_deviation": "max_deviation",
+        "runtime_seconds": "runtime_seconds",
+    }
+    group_columns = ["sample_size", "model", "condition"]
+    for keys, group in results.groupby(group_columns, sort=True):
+        sample_size, model, condition = keys
+        row: dict[str, object] = {
+            "sample_size": int(sample_size),
+            "model": str(model),
+            "condition": str(condition),
+            "n_replicates": len(group),
+            "player_order": str(group["player_order"].iloc[0]),
+            "state_mode": str(group["state_mode"].iloc[0]),
+        }
+        for source, target in metrics.items():
+            values = group[source].astype(float)
+            row[f"{target}_mean"] = float(values.mean())
+            row[f"{target}_sd"] = (
+                float(values.std(ddof=1)) if len(values) > 1 else 0.0
+            )
+            row[f"{target}_ci_lower"] = float(values.quantile(0.025))
+            row[f"{target}_ci_upper"] = float(values.quantile(0.975))
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def save_control_sweep_plot(
+    summary: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+    largest_sizes = sorted(summary["sample_size"].unique())[-3:]
+
+    for column_index, model in enumerate(CONTROL_MODELS):
+        model_data = summary[summary["model"] == model.value]
+        for row_index, zoom in enumerate((False, True)):
+            ax = axes[row_index, column_index]
+            plotted = (
+                model_data[model_data["sample_size"].isin(largest_sizes)]
+                if zoom
+                else model_data
+            )
+            for condition, group in plotted.groupby("condition", sort=False):
+                group = group.sort_values("sample_size")
+                x = group["sample_size"].to_numpy(dtype=float)
+                mean = group["corrected_mi_mean"].to_numpy(dtype=float)
+                lower = group["corrected_mi_ci_lower"].to_numpy(dtype=float)
+                upper = group["corrected_mi_ci_upper"].to_numpy(dtype=float)
+                ax.plot(x, mean, marker="o", label=condition)
+                ax.fill_between(x, lower, upper, alpha=0.13)
+            ax.axhline(0.0, color="black", linewidth=0.8)
+            ax.set_xscale("log")
+            ax.set_xlabel("Spins per run")
+            ax.set_ylabel("Bias-corrected MI (bits)")
+            title_suffix = "high-N zoom" if zoom else "all sample sizes"
+            ax.set_title(f"{model.value}: {title_suffix}")
+            ax.grid(alpha=0.25)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=2)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    fig.savefig(output_path, dpi=160)
+    plt.close(fig)
+
+
+def run_dependency_control_sweep(
+    wheel: Wheel,
+    players: list[Player],
+    base_config: SimulationConfig,
+    sample_sizes: list[int],
+    n_replicates: int,
+    output_root: Path,
+    progress_callback: ProgressCallback | None = None,
+) -> pd.DataFrame:
+    """Separate player-order effects from physical state inheritance."""
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "master_seed": base_config.seed,
+        "sample_sizes": sample_sizes,
+        "n_replicates": n_replicates,
+        "models": [model.value for model in CONTROL_MODELS],
+        "conditions": [
+            {
+                "name": name,
+                "player_order": player_order.value,
+                "state_mode": state_mode.value,
+            }
+            for name, player_order, state_mode in CONTROL_CONDITIONS
+        ],
+        "reset_definition": (
+            "Before each spin, start_turn is redrawn independently and "
+            "uniformly from [0, 1) using a control RNG separate from the "
+            "physical spinner RNG."
+        ),
+        "random_player_definition": (
+            "Before each spin, a player is drawn independently and uniformly "
+            "using a separate player-control RNG."
+        ),
+    }
+    (output_root / "control_manifest.json").write_text(
+        json.dumps(manifest, indent=2),
+        encoding="utf-8",
+    )
+    schedule = build_control_seed_schedule(
+        base_config.seed,
+        sample_sizes,
+        n_replicates,
+    )
+    schedule.to_csv(output_root / "control_seed_manifest.csv", index=False)
+
+    results_path = output_root / "control_results.csv"
+    wrote_header = False
+    rows = []
+    total_runs = len(schedule)
+    emit_progress(
+        progress_callback,
+        phase="controls",
+        completed=0,
+        total=total_runs,
+        detail="starting dependency controls",
+    )
+
+    for completed, scheduled in enumerate(schedule.itertuples(index=False), 1):
+        config = SimulationConfig(
+            model=ModelLevel(scheduled.model),
+            n_spins=int(scheduled.sample_size),
+            initial_sector=base_config.initial_sector,
+            seed=int(scheduled.seed),
+            shared_omega_mean=base_config.shared_omega_mean,
+            shared_omega_sd=base_config.shared_omega_sd,
+            player_order=PlayerOrder(scheduled.player_order),
+            state_mode=StateMode(scheduled.state_mode),
+        )
+        started_at = time.perf_counter()
+        df = simulate(wheel, players, config)
+        runtime_seconds = time.perf_counter() - started_at
+        distribution = overall_distribution(df)
+        mi = corrected_mutual_information_lag1(df["result"])
+        row = {
+            "sample_size": config.n_spins,
+            "replicate": int(scheduled.replicate),
+            "model": config.model.value,
+            "condition": str(scheduled.condition),
+            "player_order": config.player_order.value,
+            "state_mode": config.state_mode.value,
+            "seed": config.seed,
+            "raw_mi_bits": mi["raw_bits"],
+            "mi_bias_estimate_bits": mi["bias_estimate_bits"],
+            "corrected_mi_bits": mi["corrected_bits"],
+            "max_abs_sector_probability_deviation": float(
+                distribution["deviation"].abs().max()
+            ),
+            "runtime_seconds": runtime_seconds,
+        }
+        rows.append(row)
+        pd.DataFrame([row]).to_csv(
+            results_path,
+            mode="w" if not wrote_header else "a",
+            header=not wrote_header,
+            index=False,
+        )
+        wrote_header = True
+        emit_progress(
+            progress_callback,
+            phase="controls",
+            completed=completed,
+            total=total_runs,
+            model=config.model.value,
+            detail=(
+                f"{scheduled.condition} N={config.n_spins:,} "
+                f"replicate={scheduled.replicate}/{n_replicates}"
+            ),
+        )
+
+    results = pd.DataFrame(rows)
+    results.to_csv(results_path, index=False)
+    summary = summarize_control_sweep(results)
+    summary.to_csv(output_root / "control_summary.csv", index=False)
+    save_control_sweep_plot(summary, output_root / "control_mi.png")
+    write_control_report(
+        output_root,
+        summary=summary,
+        master_seed=base_config.seed,
+        n_replicates=n_replicates,
     )
     return summary
 
@@ -2066,6 +2391,16 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--control-sweep",
+        type=parse_sample_sizes,
+        metavar="N1,N2,...",
+        help=(
+            "Run Model 2/3 player-order and state-inheritance controls "
+            "over comma-separated spin counts."
+        ),
+    )
+
+    parser.add_argument(
         "--replicates",
         type=positive_int,
         default=20,
@@ -2111,8 +2446,19 @@ def parse_args() -> argparse.Namespace:
     )
 
     args = parser.parse_args()
-    if args.compare_all and args.sample_size_sweep:
-        parser.error("--compare-all and --sample-size-sweep are mutually exclusive")
+    selected_experiments = sum(
+        option is not None and option is not False
+        for option in (
+            args.compare_all,
+            args.sample_size_sweep,
+            args.control_sweep,
+        )
+    )
+    if selected_experiments > 1:
+        parser.error(
+            "--compare-all, --sample-size-sweep, and --control-sweep "
+            "are mutually exclusive"
+        )
     return args
 
 
@@ -2139,6 +2485,34 @@ def main() -> None:
     )
 
     print(f"Resolved seed: {resolved_seed}")
+
+    if args.control_sweep:
+        summary = run_dependency_control_sweep(
+            wheel=wheel,
+            players=players,
+            base_config=base_config,
+            sample_sizes=args.control_sweep,
+            n_replicates=args.replicates,
+            output_root=args.output,
+            progress_callback=progress_callback,
+        )
+        print("\n=== Dependency cause controls ===")
+        display_columns = [
+            "sample_size",
+            "model",
+            "condition",
+            "n_replicates",
+            "corrected_mi_mean",
+            "corrected_mi_ci_lower",
+            "corrected_mi_ci_upper",
+        ]
+        print(summary[display_columns].to_string(index=False))
+        report_path = args.output / "report.html"
+        print(f"\nOutputs written to: {args.output.resolve()}")
+        print(f"HTML report: {report_path.resolve()}")
+        if args.open_report:
+            open_report(report_path)
+        return
 
     if args.sample_size_sweep:
         summary = run_sample_size_sweep(

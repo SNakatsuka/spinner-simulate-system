@@ -13,7 +13,10 @@ from spinner_progress import ConsoleProgress, ProgressEvent
 from spinner_sim import (
     LifeGameSpinner,
     ModelLevel,
+    PlayerOrder,
     SimulationConfig,
+    StateMode,
+    build_control_seed_schedule,
     build_sweep_seed_schedule,
     build_default_players,
     build_default_wheel,
@@ -23,6 +26,7 @@ from spinner_sim import (
     parse_seed,
     resolve_seed,
     run_analysis,
+    run_dependency_control_sweep,
     run_sample_size_sweep,
     simulate,
     stopping_distance_turns,
@@ -80,6 +84,36 @@ def test_reproducibility() -> None:
     pd.testing.assert_frame_equal(first, second)
 
 
+def test_explicit_default_controls_preserve_existing_results() -> None:
+    default = SimulationConfig(model=ModelLevel.MODEL_2, n_spins=100, seed=31)
+    explicit = SimulationConfig(
+        model=ModelLevel.MODEL_2,
+        n_spins=100,
+        seed=31,
+        player_order=PlayerOrder.FIXED_CYCLE,
+        state_mode=StateMode.INHERIT,
+    )
+    first = simulate(build_default_wheel(), build_default_players(), default)
+    second = simulate(build_default_wheel(), build_default_players(), explicit)
+    pd.testing.assert_frame_equal(first, second)
+
+
+def test_random_player_and_reset_controls_are_reproducible() -> None:
+    config = SimulationConfig(
+        model=ModelLevel.MODEL_2,
+        n_spins=100,
+        seed=88,
+        player_order=PlayerOrder.RANDOM,
+        state_mode=StateMode.RESET_UNIFORM,
+    )
+    first = simulate(build_default_wheel(), build_default_players(), config)
+    second = simulate(build_default_wheel(), build_default_players(), config)
+    pd.testing.assert_frame_equal(first, second)
+    inherited = first["result_turn"].to_numpy()[:-1]
+    next_starts = first["start_turn"].to_numpy()[1:]
+    assert not np.allclose(inherited, next_starts)
+
+
 def test_model0_is_near_uniform_with_fixed_seed() -> None:
     config = SimulationConfig(model=ModelLevel.MODEL_0, n_spins=20_000, seed=9)
     results = simulate(build_default_wheel(), build_default_players(), config)
@@ -130,6 +164,14 @@ def test_sweep_seed_schedule_is_reproducible() -> None:
     pd.testing.assert_frame_equal(first, second)
     assert first["seed"].nunique() == len(first)
     assert len(first) == 2 * 3 * 4
+
+
+def test_control_seed_schedule_is_reproducible() -> None:
+    first = build_control_seed_schedule(456, [30, 60], 2)
+    second = build_control_seed_schedule(456, [30, 60], 2)
+    pd.testing.assert_frame_equal(first, second)
+    assert first["seed"].nunique() == len(first)
+    assert len(first) == 2 * 2 * 2 * 4
 
 
 def test_console_progress_shows_completion() -> None:
@@ -204,8 +246,36 @@ def test_sample_size_sweep_writes_replayable_report(tmp_path: Path) -> None:
     assert (tmp_path / "sweep_results.csv").exists()
     assert (tmp_path / "sweep_summary.csv").exists()
     assert (tmp_path / "sweep.png").exists()
+    assert (tmp_path / "sweep_high_n.png").exists()
     report = (tmp_path / "report.html").read_text(encoding="utf-8")
     assert "Repeated sample-size experiment" in report
+    assert "data:image/png;base64," in report
+
+
+def test_dependency_control_sweep_writes_report(tmp_path: Path) -> None:
+    config = SimulationConfig(model=ModelLevel.MODEL_3, n_spins=20, seed=91)
+    summary = run_dependency_control_sweep(
+        build_default_wheel(),
+        build_default_players(),
+        config,
+        sample_sizes=[20, 40],
+        n_replicates=2,
+        output_root=tmp_path,
+    )
+    assert len(summary) == 2 * 2 * 4
+    assert set(summary["condition"]) == {
+        "fixed_inherit",
+        "random_inherit",
+        "fixed_reset",
+        "random_reset",
+    }
+    assert (tmp_path / "control_manifest.json").exists()
+    assert (tmp_path / "control_seed_manifest.csv").exists()
+    assert (tmp_path / "control_results.csv").exists()
+    assert (tmp_path / "control_summary.csv").exists()
+    assert (tmp_path / "control_mi.png").exists()
+    report = (tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "Dependency cause controls" in report
     assert "data:image/png;base64," in report
 
 

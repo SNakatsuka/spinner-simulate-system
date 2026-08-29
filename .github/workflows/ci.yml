@@ -39,10 +39,22 @@ jobs:
           --output ci-sweep
           --quiet
 
+      - name: Generate cause-control smoke report
+        if: matrix.python-version == '3.12'
+        run: >-
+          python spinner_sim.py
+          --control-sweep 100,300
+          --replicates 2
+          --seed 67890
+          --output ci-controls
+          --quiet
+
       - name: Upload smoke report
         if: matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4
         with:
-          name: spinner-sweep-report
-          path: ci-sweep/
+          name: spinner-experiment-reports
+          path: |
+            ci-sweep/
+            ci-controls/
           if-no-files-found: error
